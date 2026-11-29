@@ -40,6 +40,7 @@
         if (!queueItem) return;
         var itemFolder = window.getItemFolder ? window.getItemFolder(queueItem) : "";
         if (itemFolder === folder && (queueItem.status === 'UPLOADING' || queueItem.status === 'QUEUED')) {
+          if (queueItem.activeXhrs) { queueItem.activeXhrs.forEach(function (x) { try { x.abort(); } catch (e) { } }); }
           if (queueItem.xhr) { try { queueItem.xhr.abort(); } catch (abortErr) { } }
           idsToPause.push(queueItem.id);
         }
@@ -50,7 +51,9 @@
         }
       }
     } else if (item.status === 'UPLOADING' || item.status === 'QUEUED') {
-      if (item.xhr) { try { item.xhr.abort(); } catch (abortErr) { } }
+      if (item.activeXhrs) { item.activeXhrs.forEach(function (x) { try { x.abort(); } catch (e) { } }); }
+      if (item.activeXhrs) { item.activeXhrs.forEach(function (x) { try { x.abort(); } catch (e) { } }); }
+    if (item.xhr) { try { item.xhr.abort(); } catch (abortErr) { } }
       if (window.LanvanStore) {
         window.LanvanStore.dispatch('UPDATE_UPLOAD_STATUS', { id: uploadId, status: 'PAUSED' });
       }
@@ -108,6 +111,7 @@
     var item = getQueueItem(uploadId);
     if (!item) return;
 
+    if (item.activeXhrs) { item.activeXhrs.forEach(function (x) { try { x.abort(); } catch (e) { } }); }
     if (item.xhr) { try { item.xhr.abort(); } catch (abortErr) { } }
 
     var fileName = window.getItemName ? window.getItemName(item) : "";

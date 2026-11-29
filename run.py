@@ -576,7 +576,7 @@ if __name__ == "__main__":
             "--port", str(port),
             "--log-level", "info",
             "--timeout-keep-alive", "5",
-            "--timeout-graceful-shutdown", "3",
+            "--timeout-graceful-shutdown", "10",
         ]
         if use_https:
             cmd += ["--ssl-keyfile", SSL_KEY_PATH, "--ssl-certfile", SSL_CERT_PATH]
@@ -661,7 +661,7 @@ if __name__ == "__main__":
             print("\n[INFO] Ctrl+C received - stopping server...")
             try:
                 proc.terminate() # Actively stop the child uvicorn process
-                proc.wait(timeout=8)   # give uvicorn time to finish gracefully
+                proc.wait(timeout=12)   # give uvicorn time to finish active transfers gracefully
             except subprocess.TimeoutExpired:
                 print("[WARN] Server did not stop in time - force killing...")
                 proc.kill()

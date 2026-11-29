@@ -5,6 +5,7 @@ Clean implementation without duplicate functions
 
 import os
 import sys
+import json
 import time
 import threading
 from pathlib import Path
@@ -36,10 +37,12 @@ class StreamingFile:
     completed: bool = False
     error: Optional[str] = None
     total_size: int = 0
+    chunk_size: int = 0
     assembled_size: int = 0
     chunk_data: Dict[int, bytes] = field(default_factory=dict)
     last_assembled_chunk: int = 0
     start_time: float = field(default_factory=time.time)
+    last_activity_time: float = field(default_factory=time.time)
 
 class StreamingChunkAssembler:
     def __init__(self, temp_folder: Path, upload_folder: Path):
@@ -72,14 +75,122 @@ class StreamingChunkAssembler:
             "MemoryBudgetMB": round(self._max_total_chunks_memory / (1024 * 1024), 1)
         })
 
-    def register_file(self, file_id: str, expected_parts: int, filename: str, total_size: int):
-        """Register a file for streaming assembly"""
+    def _manifest_path(self, file_id: str) -> Path:
+        chunk_prefix = file_id.replace("/", "__")
+        return self.temp_folder / f"{chunk_prefix}.manifest.json"
+
+    def _save_manifest(self, file_id: str):
+        sf = self.streaming_files.get(file_id)
+        if not sf:
+            return
+        try:
+            self.temp_folder.mkdir(parents=True, exist_ok=True)
+            manifest = {
+                "file_id": file_id,
+                "filename": sf.filename,
+                "expected_parts": sf.expected_parts,
+                "total_size": sf.total_size,
+                "chunk_size": sf.chunk_size,
+                "last_assembled_chunk": sf.last_assembled_chunk,
+                "temp_path": str(sf.temp_path) if sf.temp_path else None,
+                "final_path": str(sf.final_path) if sf.final_path else None,
+                "updated_at": time.time(),
+            }
+            m_path = self._manifest_path(file_id)
+            tmp_m = m_path.with_suffix(".manifest.tmp")
+            with open(tmp_m, "w", encoding="utf-8") as f:
+                json.dump(manifest, f)
+            tmp_m.replace(m_path)
+        except Exception:
+            pass
+
+    def _remove_manifest(self, file_id: str):
+        try:
+            self._manifest_path(file_id).unlink(missing_ok=True)
+            self._manifest_path(file_id).with_suffix(".manifest.tmp").unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    def _try_rehydrate_from_manifest(self, file_id: str, expected_parts: int, total_size: int = 0, chunk_size: int = 0) -> Optional[StreamingFile]:
+        m_path = self._manifest_path(file_id)
+        if not m_path.exists():
+            return None
+        try:
+            with open(m_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if data.get("expected_parts") != expected_parts:
+                return None
+            if total_size > 0 and data.get("total_size", 0) > 0 and data["total_size"] != total_size:
+                return None
+            if chunk_size > 0 and data.get("chunk_size", 0) > 0 and data["chunk_size"] != chunk_size:
+                return None
+            temp_path_str = data.get("temp_path")
+            final_path_str = data.get("final_path")
+            last_chunk = int(data.get("last_assembled_chunk", 0))
+            temp_p = Path(temp_path_str) if temp_path_str else None
+            if temp_p and not temp_p.exists() and last_chunk > 0:
+                return None
+            sf = StreamingFile(
+                filename=data.get("filename", file_id),
+                expected_parts=expected_parts,
+                total_size=total_size or int(data.get("total_size", 0)),
+                chunk_size=chunk_size or int(data.get("chunk_size", 0)),
+                temp_path=temp_p,
+                final_path=Path(final_path_str) if final_path_str else None,
+                last_assembled_chunk=last_chunk,
+                received_parts=set(range(1, last_chunk + 1)) if last_chunk > 0 else set(),
+            )
+            return sf
+        except Exception:
+            return None
+
+    def get_resume_state(self, file_id: str, expected_parts: int, total_size: int = 0, chunk_size: int = 0) -> Dict:
+        """Return persisted/active received parts for resumable uploads."""
+        sf = self.streaming_files.get(file_id)
+        if not sf:
+            sf = self._try_rehydrate_from_manifest(file_id, expected_parts, total_size, chunk_size)
+            if sf:
+                self.streaming_files[file_id] = sf
+        received = set(sf.received_parts) if sf else set()
+        # Also include any .partN files on disk
+        chunk_prefix = file_id.replace("/", "__")
+        if self.temp_folder.exists():
+            for p_file in self.temp_folder.glob(f"{chunk_prefix}.part*"):
+                try:
+                    part_str = p_file.name.rsplit(".part", 1)[-1]
+                    if part_str.isdigit():
+                        received.add(int(part_str))
+                except Exception:
+                    pass
+        if not received:
+            return {"resumable": False, "received_parts": [], "last_assembled_chunk": 0}
+        return {
+            "resumable": True,
+            "received_parts": sorted(received),
+            "last_assembled_chunk": sf.last_assembled_chunk if sf else 0,
+        }
+
+    def register_file(self, file_id: str, expected_parts: int, filename: str, total_size: int, chunk_size: int = 0):
+        """Register a file for streaming assembly (idempotent & rehydrates from manifest)."""
+        existing = self.streaming_files.get(file_id)
+        if existing and not existing.completed:
+            existing.last_activity_time = time.time()
+            return {"status": "already_registered", "file_id": file_id}
+
+        rehydrated = self._try_rehydrate_from_manifest(file_id, expected_parts, total_size, chunk_size)
+        if rehydrated:
+            self.streaming_files[file_id] = rehydrated
+            logger.info("UPLOAD", "Rehydrated streaming session from manifest", details={"FileID": file_id, "LastChunk": rehydrated.last_assembled_chunk})
+            return {"status": "rehydrated", "file_id": file_id}
+
         streaming_file = StreamingFile(
             filename=filename,
             expected_parts=expected_parts,
-            total_size=total_size
+            total_size=total_size,
+            chunk_size=chunk_size
         )
         self.streaming_files[file_id] = streaming_file
+        self._save_manifest(file_id)
         logger.info("UPLOAD", "File registered for streaming", details={"FileID": file_id, "Parts": expected_parts, "Size": total_size})
         return {"status": "registered", "file_id": file_id}
 
@@ -87,8 +198,9 @@ class StreamingChunkAssembler:
         now = time.time()
         stale_ids = []
         for file_id, sf in self.streaming_files.items():
-            age = now - sf.start_time
-            if age > self._max_session_age_seconds and not sf.completed:
+            # Use last_activity_time so long-running >3GB uploads are not evicted while active
+            idle_age = now - sf.last_activity_time
+            if idle_age > self._max_session_age_seconds and not sf.completed:
                 stale_ids.append(file_id)
         
         for file_id in stale_ids:
@@ -103,19 +215,23 @@ class StreamingChunkAssembler:
             return {"status": "error", "msg": "File not registered"}
         
         streaming_file = self.streaming_files[file_id]
-        
+        streaming_file.last_activity_time = time.time()
+
         chunk_len = len(chunk_data)
         if getattr(streaming_file, 'disabled', False) or (self._current_chunks_memory + chunk_len > self._max_total_chunks_memory):
-            logger.warn("STORAGE", "Memory cap exceeded, using disk chunk storage", details={"FileID": file_id})
+            logger.warn("STORAGE", "Memory cap exceeded, spilling chunk to disk", details={"FileID": file_id, "Chunk": chunk_number})
+            # Spill buffered out-of-order chunks to disk without destroying already-assembled .tmp progress
             streaming_file.disabled = True
-            freed_bytes = sum(len(d) for d in streaming_file.chunk_data.values())
-            self._current_chunks_memory = max(0, self._current_chunks_memory - freed_bytes)
-            streaming_file.chunk_data.clear()
-            if streaming_file.temp_path and streaming_file.temp_path.exists():
-                try:
-                    streaming_file.temp_path.unlink()
-                except Exception as e:
-                    logger.warn("STORAGE", "Failed to remove partial streaming temp file", details={"Reason": str(e)})
+            if streaming_file.chunk_data:
+                chunk_prefix = file_id.replace("/", "__")
+                freed_bytes = 0
+                for buffered_part, buffered_bytes in list(streaming_file.chunk_data.items()):
+                    part_file = self.temp_folder / f"{chunk_prefix}.part{buffered_part}"
+                    with open(part_file, "wb") as pf:
+                        pf.write(buffered_bytes)
+                    freed_bytes += len(buffered_bytes)
+                self._current_chunks_memory = max(0, self._current_chunks_memory - freed_bytes)
+                streaming_file.chunk_data.clear()
             return {"status": "fallback_to_disk", "msg": "Server RAM limit reached — using disk chunk storage"}
         
         now = time.time()
@@ -142,9 +258,8 @@ class StreamingChunkAssembler:
 
     def _try_real_time_assembly(self, file_id: str):
         streaming_file = self.streaming_files[file_id]
-        if _TERMUX_MODE:
-            self._assemble_available_chunks(file_id)
-        elif len(streaming_file.chunk_data) >= 5:
+        next_expected = streaming_file.last_assembled_chunk + 1
+        if next_expected in streaming_file.chunk_data:
             self._assemble_available_chunks(file_id)
 
     def _assemble_available_chunks(self, file_id: str):
@@ -186,6 +301,7 @@ class StreamingChunkAssembler:
                 logger.debug("UPLOAD", "Real-time assembled chunks", details={"FileID": file_id, "Start": consecutive_chunks[0], "End": consecutive_chunks[-1]})
                 streaming_file.last_assembled_chunk = consecutive_chunks[-1]
                 streaming_file.processing_started = True
+                self._save_manifest(file_id)
                 
             except Exception as e:
                 streaming_file.error = f"Assembly error: {str(e)}"
@@ -260,6 +376,7 @@ class StreamingChunkAssembler:
                             raise rename_err
 
             streaming_file.completed = True
+            self._remove_manifest(file_id)
             
             actual_size = streaming_file.final_path.stat().st_size
             duration = time.time() - streaming_file.start_time
@@ -369,6 +486,7 @@ class StreamingChunkAssembler:
                     streaming_file.temp_path.unlink(missing_ok=True)
                 except Exception as e:
                     logger.warn("STORAGE", "Failed to delete temp file in cleanup", details={"FileID": file_id, "Reason": str(e)})
+            self._remove_manifest(file_id)
             del self.streaming_files[file_id]
             logger.debug("STORAGE", "Cleaned up streaming session", details={"FileID": file_id})
 

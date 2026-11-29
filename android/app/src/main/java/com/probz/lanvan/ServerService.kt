@@ -10,7 +10,9 @@ import android.content.Intent
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -22,6 +24,17 @@ class ServerService : Service() {
     private var serverThread: Thread? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private val wakeLockHandler = Handler(Looper.getMainLooper())
+    private val wakeLockRenewRunnable = object : Runnable {
+        override fun run() {
+            if (isRunning && !isStopping) {
+                try {
+                    wakeLock?.acquire(30 * 60 * 1000L)
+                } catch (_: Exception) {}
+                wakeLockHandler.postDelayed(this, 25 * 60 * 1000L)
+            }
+        }
+    }
     
     private var instancePort = "5000"
     private var instanceUseHttps = "false"
@@ -321,11 +334,16 @@ class ServerService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun acquireLocks() {
-        // CPU Wake Lock — 30-minute safety timeout prevents battery drain on crash
+        // CPU Wake Lock — non-reference-counted 30-min lease renewed every 25 min while running
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Lanvan::ServerWakelock").apply {
-            acquire(30 * 60 * 1000L) // 30-minute timeout
+        if (wakeLock == null) {
+            wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Lanvan::ServerWakelock").apply {
+                setReferenceCounted(false)
+            }
         }
+        wakeLock?.acquire(30 * 60 * 1000L)
+        wakeLockHandler.removeCallbacks(wakeLockRenewRunnable)
+        wakeLockHandler.postDelayed(wakeLockRenewRunnable, 25 * 60 * 1000L)
 
         // WiFi Lock — use FULL_LOW_LATENCY on API 29+, fallback to HIGH_PERF
         val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
@@ -335,12 +353,18 @@ class ServerService : Service() {
             @Suppress("DEPRECATION")
             WifiManager.WIFI_MODE_FULL_HIGH_PERF
         }
-        wifiLock = wifiManager.createWifiLock(wifiLockMode, "Lanvan::ServerWifiLock").apply {
-            acquire()
+        if (wifiLock == null) {
+            wifiLock = wifiManager.createWifiLock(wifiLockMode, "Lanvan::ServerWifiLock").apply {
+                setReferenceCounted(false)
+            }
+        }
+        if (wifiLock?.isHeld == false) {
+            wifiLock?.acquire()
         }
     }
 
     private fun releaseLocks() {
+        wakeLockHandler.removeCallbacks(wakeLockRenewRunnable)
         try {
             if (wakeLock?.isHeld == true) wakeLock?.release()
             if (wifiLock?.isHeld == true) wifiLock?.release()

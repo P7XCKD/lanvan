@@ -225,8 +225,8 @@ def run_fastapi_server(port="5000", use_https="false", files_dir=None, is_debug=
         "port": int(port),
         "log_level": "warning" if not is_debug else "info",
         "access_log": False if not is_debug else True,
-        "timeout_keep_alive": 1,
-        "timeout_graceful_shutdown": 1
+        "timeout_keep_alive": 5,
+        "timeout_graceful_shutdown": 15
     }
     
     if str(use_https).lower() == "true":

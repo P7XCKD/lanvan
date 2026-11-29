@@ -300,7 +300,16 @@ class DownloadEngine:
     def __init__(self):
         self.stat_cache = FileStatCache(max_entries=500, ttl_seconds=300.0)
         self.analytics = DownloadAnalytics(max_history=100)
-        self.scheduler = DownloadScheduler(global_max=100, per_ip_max=16, max_buckets=512, idle_ttl=60.0)
+        # Apply tighter concurrency bounds on Android/Termux to prevent memory exhaustion
+        is_mobile = False
+        try:
+            from app.utils.termux_compat import is_android_environment, is_termux_environment
+            is_mobile = is_android_environment() or is_termux_environment()
+        except Exception:
+            pass
+        global_max = 24 if is_mobile else 100
+        per_ip_max = 6 if is_mobile else 16
+        self.scheduler = DownloadScheduler(global_max=global_max, per_ip_max=per_ip_max, max_buckets=512, idle_ttl=60.0)
 
     def classify_request(self, request: Request, safe_name: str, file_size: int) -> Dict[str, Any]:
         """Classify client capabilities and select optimal transfer strategy."""
