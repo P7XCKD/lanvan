@@ -3,18 +3,26 @@ import NIOCore
 import NIOHTTP1
 import NIOFoundationCompat
 
-/// NIOHTTP1 channel handler that dispatches requests to `Router` and streams file responses in bounded chunks.
+/// NIOHTTP1 channel handler that dispatches routing & file I/O off the NIO event loop onto `ioQueue`
+/// and streams responses in bounded 512 KB chunks with deterministic handle cleanup.
 final class HTTPServerHandler: ChannelInboundHandler {
     typealias InboundIn = HTTPServerRequestPart
     typealias OutboundOut = HTTPServerResponsePart
 
     private let router: Router
+    private let ioQueue: DispatchQueue
     private var requestHead: HTTPRequestHead?
+    private var bodyBuffer = Data()
     private var activeFileHandle: FileHandle?
-    private let streamChunkSize = 512 * 1024
+    private var pendingDeleteURL: URL?
+    private var isClosed = false
 
-    init(router: Router) {
+    private let streamChunkSize = 512 * 1024
+    private let maxBufferedBodyBytes = 4 * 1024 * 1024 // Stage 2 metadata/form body cap (Stage 3 streams uploads)
+
+    init(router: Router, ioQueue: DispatchQueue = DispatchQueue(label: "com.probz.lanvan.file-io", qos: .userInitiated, attributes: .concurrent)) {
         self.router = router
+        self.ioQueue = ioQueue
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
@@ -22,31 +30,60 @@ final class HTTPServerHandler: ChannelInboundHandler {
         switch part {
         case .head(let head):
             self.requestHead = head
-        case .body:
-            // Stage 1 handles GET/HEAD; streaming multipart upload body handling is added in Stage 3.
-            break
+            self.bodyBuffer.removeAll(keepingCapacity: true)
+        case .body(var buffer):
+            if bodyBuffer.count + buffer.readableBytes <= maxBufferedBodyBytes,
+               let bytes = buffer.readBytes(length: buffer.readableBytes) {
+                bodyBuffer.append(contentsOf: bytes)
+            }
         case .end:
             guard let head = requestHead else { return }
+            let capturedBody = bodyBuffer
             self.requestHead = nil
-            let response = router.handle(method: head.method, uri: head.uri, headers: head.headers)
-            writeResponse(response, version: head.version, keepAlive: head.isKeepAlive, context: context)
+            self.bodyBuffer.removeAll(keepingCapacity: false)
+
+            // Dispatch routing and disk operations off the NIO event loop.
+            ioQueue.async { [weak self] in
+                guard let self else { return }
+                let response = self.router.handle(
+                    method: head.method,
+                    uri: head.uri,
+                    headers: head.headers,
+                    body: capturedBody
+                )
+                context.eventLoop.execute {
+                    guard !self.isClosed else {
+                        if case .fileRange(_, _, _, _, _, _, let delURL) = response, let delURL {
+                            try? FileManager.default.removeItem(at: delURL)
+                        }
+                        return
+                    }
+                    self.writeResponse(response, version: head.version, keepAlive: head.isKeepAlive, context: context)
+                }
+            }
         }
     }
 
     func channelInactive(context: ChannelHandlerContext) {
-        closeActiveFileHandle()
+        isClosed = true
+        cleanupResources()
         context.fireChannelInactive()
     }
 
     func errorCaught(context: ChannelHandlerContext, error: Error) {
-        closeActiveFileHandle()
+        isClosed = true
+        cleanupResources()
         context.close(promise: nil)
     }
 
-    private func closeActiveFileHandle() {
+    private func cleanupResources() {
         if let handle = activeFileHandle {
             try? handle.close()
             activeFileHandle = nil
+        }
+        if let delURL = pendingDeleteURL {
+            try? FileManager.default.removeItem(at: delURL)
+            pendingDeleteURL = nil
         }
     }
 
@@ -82,41 +119,83 @@ final class HTTPServerHandler: ChannelInboundHandler {
             }
 
         case .file(let status, let contentType, let fileURL, let size, let extraHeaders):
-            var headers = HTTPHeaders()
-            headers.add(name: "Content-Type", value: contentType)
-            headers.add(name: "Content-Length", value: "\(size)")
-            headers.add(name: "Connection", value: keepAlive ? "keep-alive" : "close")
-            for (k, v) in extraHeaders {
-                headers.replaceOrAdd(name: k, value: v)
+            streamFileRange(
+                status: status,
+                contentType: contentType,
+                fileURL: fileURL,
+                offset: 0,
+                length: size,
+                extraHeaders: extraHeaders,
+                deleteAfterSend: nil,
+                version: version,
+                keepAlive: keepAlive,
+                context: context
+            )
+
+        case .fileRange(let status, let contentType, let fileURL, let offset, let length, let extraHeaders, let deleteAfterSend):
+            streamFileRange(
+                status: status,
+                contentType: contentType,
+                fileURL: fileURL,
+                offset: offset,
+                length: length,
+                extraHeaders: extraHeaders,
+                deleteAfterSend: deleteAfterSend,
+                version: version,
+                keepAlive: keepAlive,
+                context: context
+            )
+        }
+    }
+
+    private func streamFileRange(
+        status: HTTPResponseStatus,
+        contentType: String,
+        fileURL: URL,
+        offset: Int64,
+        length: Int64,
+        extraHeaders: [(String, String)],
+        deleteAfterSend: URL?,
+        version: HTTPVersion,
+        keepAlive: Bool,
+        context: ChannelHandlerContext
+    ) {
+        var headers = HTTPHeaders()
+        headers.add(name: "Content-Type", value: contentType)
+        headers.add(name: "Content-Length", value: "\(length)")
+        headers.add(name: "Connection", value: keepAlive ? "keep-alive" : "close")
+        for (k, v) in extraHeaders {
+            headers.replaceOrAdd(name: k, value: v)
+        }
+
+        let head = HTTPResponseHead(version: version, status: status, headers: headers)
+        context.write(wrapOutboundOut(.head(head)), promise: nil)
+
+        self.pendingDeleteURL = deleteAfterSend
+
+        do {
+            let handle = try FileHandle(forReadingFrom: fileURL)
+            if offset > 0 {
+                try handle.seek(toOffset: UInt64(offset))
             }
-
-            let head = HTTPResponseHead(version: version, status: status, headers: headers)
-            context.write(wrapOutboundOut(.head(head)), promise: nil)
-
-            do {
-                let handle = try FileHandle(forReadingFrom: fileURL)
-                self.activeFileHandle = handle
-                streamNextChunk(handle: handle, context: context, keepAlive: keepAlive)
-            } catch {
-                context.writeAndFlush(wrapOutboundOut(.end(nil))).whenComplete { _ in
-                    context.close(promise: nil)
-                }
+            self.activeFileHandle = handle
+            streamNextChunk(handle: handle, remaining: length, context: context, keepAlive: keepAlive)
+        } catch {
+            cleanupResources()
+            context.writeAndFlush(wrapOutboundOut(.end(nil))).whenComplete { _ in
+                context.close(promise: nil)
             }
         }
     }
 
-    private func streamNextChunk(handle: FileHandle, context: ChannelHandlerContext, keepAlive: Bool) {
-        let chunkData: Data?
-        do {
-            chunkData = try handle.read(upToCount: streamChunkSize)
-        } catch {
-            closeActiveFileHandle()
-            context.close(promise: nil)
-            return
-        }
-
-        guard let chunkData, !chunkData.isEmpty else {
-            closeActiveFileHandle()
+    private func streamNextChunk(
+        handle: FileHandle,
+        remaining: Int64,
+        context: ChannelHandlerContext,
+        keepAlive: Bool
+    ) {
+        guard remaining > 0 else {
+            cleanupResources()
             let endPromise = context.eventLoop.makePromise(of: Void.self)
             context.writeAndFlush(wrapOutboundOut(.end(nil)), promise: endPromise)
             if !keepAlive {
@@ -127,15 +206,45 @@ final class HTTPServerHandler: ChannelInboundHandler {
             return
         }
 
-        var buffer = context.channel.allocator.buffer(capacity: chunkData.count)
-        buffer.writeBytes(chunkData)
-        context.writeAndFlush(wrapOutboundOut(.body(.byteBuffer(buffer)))).whenComplete { result in
-            switch result {
-            case .success:
-                self.streamNextChunk(handle: handle, context: context, keepAlive: keepAlive)
-            case .failure:
-                self.closeActiveFileHandle()
-                context.close(promise: nil)
+        let toRead = Int(min(Int64(streamChunkSize), remaining))
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            let chunkData: Data?
+            do {
+                chunkData = try handle.read(upToCount: toRead)
+            } catch {
+                context.eventLoop.execute {
+                    self.cleanupResources()
+                    context.close(promise: nil)
+                }
+                return
+            }
+
+            context.eventLoop.execute {
+                guard !self.isClosed, let chunkData, !chunkData.isEmpty else {
+                    self.cleanupResources()
+                    let endPromise = context.eventLoop.makePromise(of: Void.self)
+                    context.writeAndFlush(wrapOutboundOut(.end(nil)), promise: endPromise)
+                    if !keepAlive {
+                        endPromise.futureResult.whenComplete { _ in
+                            context.close(promise: nil)
+                        }
+                    }
+                    return
+                }
+
+                var buffer = context.channel.allocator.buffer(capacity: chunkData.count)
+                buffer.writeBytes(chunkData)
+                let nextRemaining = remaining - Int64(chunkData.count)
+                context.writeAndFlush(wrapOutboundOut(.body(.byteBuffer(buffer)))).whenComplete { result in
+                    switch result {
+                    case .success:
+                        self.streamNextChunk(handle: handle, remaining: nextRemaining, context: context, keepAlive: keepAlive)
+                    case .failure:
+                        self.cleanupResources()
+                        context.close(promise: nil)
+                    }
+                }
             }
         }
     }

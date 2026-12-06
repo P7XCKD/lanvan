@@ -5,12 +5,23 @@ import NIOHTTP1
 public enum RouteResponse: Sendable {
     case data(status: HTTPResponseStatus, contentType: String, body: Data, headers: [(String, String)] = [])
     case file(status: HTTPResponseStatus, contentType: String, url: URL, size: Int64, headers: [(String, String)] = [])
+    case fileRange(
+        status: HTTPResponseStatus,
+        contentType: String,
+        url: URL,
+        offset: Int64,
+        length: Int64,
+        headers: [(String, String)] = [],
+        deleteAfterSend: URL? = nil
+    )
 }
 
-/// Dispatches Stage 1 HTTP requests while matching the Python backend's endpoints and JSON payloads.
+/// Dispatches Stage 1 + Stage 2 HTTP requests matching the Python backend's routes and JSON contracts.
 public final class Router: @unchecked Sendable {
     private let storagePaths: StoragePaths
     private let templateRenderer: TemplateRenderer
+    private let fileService: FileService
+    private let versionStore: VersionStore
     private let startTime: Date
     private let portProvider: () -> Int
     private let generationProvider: () -> Int
@@ -19,6 +30,8 @@ public final class Router: @unchecked Sendable {
     public init(
         storagePaths: StoragePaths,
         templateRenderer: TemplateRenderer,
+        fileService: FileService? = nil,
+        versionStore: VersionStore? = nil,
         startTime: Date = Date(),
         portProvider: @escaping () -> Int,
         generationProvider: @escaping () -> Int,
@@ -26,61 +39,338 @@ public final class Router: @unchecked Sendable {
     ) {
         self.storagePaths = storagePaths
         self.templateRenderer = templateRenderer
+        let resolvedVersionStore = versionStore ?? VersionStore(storagePaths: storagePaths)
+        self.versionStore = resolvedVersionStore
+        self.fileService = fileService ?? FileService(storagePaths: storagePaths, versionStore: resolvedVersionStore)
         self.startTime = startTime
         self.portProvider = portProvider
         self.generationProvider = generationProvider
         self.networkProvider = networkProvider
     }
 
-    public func handle(method: HTTPMethod, uri: String, headers: HTTPHeaders) -> RouteResponse {
-        let pathOnly = uri.split(separator: "?", maxSplits: 1).first.map(String.init) ?? "/"
+    public func handle(method: HTTPMethod, uri: String, headers: HTTPHeaders, body: Data = Data()) -> RouteResponse {
+        let parts = uri.split(separator: "?", maxSplits: 1)
+        let pathOnly = parts.first.map(String.init) ?? "/"
+        let queryString = parts.count > 1 ? String(parts[1]) : ""
+        let queryParams = Self.parseFormURLEncoded(queryString)
 
-        guard method == .GET || method == .HEAD else {
-            return jsonError(status: .methodNotAllowed, message: "Method not allowed in Stage 1")
-        }
+        if method == .GET || method == .HEAD {
+            switch pathOnly {
+            case "/":
+                return serveTemplate("index.html", context: .init(defaultView: "file", showClipboardOnly: false), headOnly: method == .HEAD)
+            case "/clipboard":
+                return serveTemplate("clipboard.html", context: .init(defaultView: "clipboard", showClipboardOnly: true), headOnly: method == .HEAD)
+            case "/favicon.ico":
+                return serveStatic(relativePath: "images/icon.png", headOnly: method == .HEAD)
+            case "/api/server-status":
+                return serveServerStatus(headers: headers)
+            case "/api/platform-status":
+                return servePlatformStatus()
+            case "/api/network-info", "/api/system/network-info":
+                return serveNetworkInfo()
+            case "/ios-check":
+                return serveIOSCheck(headers: headers)
+            case "/api/mdns-info":
+                return serveMDNSInfo()
+            case "/api/aes-config":
+                return serveAESConfig()
+            case "/api/files":
+                return serveApiFiles()
+            case "/api/folders":
+                return serveListFolders()
+            case "/download-all":
+                return serveDownloadAllZip(headOnly: method == .HEAD)
+            default:
+                break
+            }
 
-        switch pathOnly {
-        case "/":
-            return serveTemplate("index.html", context: .init(defaultView: "file", showClipboardOnly: false), headOnly: method == .HEAD)
-
-        case "/clipboard":
-            return serveTemplate("clipboard.html", context: .init(defaultView: "clipboard", showClipboardOnly: true), headOnly: method == .HEAD)
-
-        case "/favicon.ico":
-            return serveStatic(relativePath: "images/icon.png", headOnly: method == .HEAD)
-
-        case "/api/server-status":
-            return serveServerStatus(headers: headers)
-
-        case "/api/platform-status":
-            return servePlatformStatus()
-
-        case "/api/network-info", "/api/system/network-info":
-            return serveNetworkInfo()
-
-        case "/ios-check":
-            return serveIOSCheck(headers: headers)
-
-        case "/api/mdns-info":
-            return serveMDNSInfo()
-
-        case "/api/aes-config":
-            return serveAESConfig()
-
-        default:
             if pathOnly.hasPrefix("/static/") {
-                let rel = String(pathOnly.dropFirst("/static/".count))
-                return serveStatic(relativePath: rel, headOnly: method == .HEAD)
+                return serveStatic(relativePath: String(pathOnly.dropFirst("/static/".count)), headOnly: method == .HEAD)
             }
             if pathOnly.hasPrefix("/images/") {
-                let rel = "images/" + String(pathOnly.dropFirst("/images/".count))
-                return serveStatic(relativePath: rel, headOnly: method == .HEAD)
+                return serveStatic(relativePath: "images/" + String(pathOnly.dropFirst("/images/".count)), headOnly: method == .HEAD)
             }
+            if pathOnly.hasPrefix("/api/folders/") && pathOnly.hasSuffix("/files") {
+                let inner = String(pathOnly.dropFirst("/api/folders/".count).dropLast("/files".count))
+                let res = fileService.listFolderContents(folderPath: inner)
+                return jsonResponse(res.payload, status: HTTPResponseStatus(statusCode: res.statusCode))
+            }
+            if pathOnly.hasPrefix("/download/") {
+                let rawFile = String(pathOnly.dropFirst("/download/".count))
+                return serveDownloadFile(rawPath: rawFile, headers: headers, query: queryParams, headOnly: method == .HEAD)
+            }
+            if pathOnly.hasPrefix("/download-folder/") {
+                let rawFolder = String(pathOnly.dropFirst("/download-folder/".count))
+                return serveDownloadFolderZip(folderPath: rawFolder, headOnly: method == .HEAD)
+            }
+            if pathOnly.hasPrefix("/api/files/") && pathOnly.hasSuffix("/history") {
+                let lfId = String(pathOnly.dropFirst("/api/files/".count).dropLast("/history".count))
+                return serveVersionHistory(logicalFileId: lfId)
+            }
+            if pathOnly.hasPrefix("/api/files/") && pathOnly.hasSuffix("/download") {
+                let lfId = String(pathOnly.dropFirst("/api/files/".count).dropLast("/download".count))
+                return serveVersionDownload(logicalFileId: lfId, versionId: queryParams["version_id"], headOnly: method == .HEAD)
+            }
+
             return jsonError(status: .notFound, message: "Not Found")
+        }
+
+        if method == .POST {
+            let form = Self.parseRequestFields(headers: headers, body: body)
+
+            switch pathOnly {
+            case "/api/files/mkdir", "/mkdir", "/files/mkdir":
+                let name = form["folder_name"] ?? ""
+                let res = fileService.createFolder(name: name, parentPath: form["parent_path"])
+                return jsonResponse(res.payload, status: HTTPResponseStatus(statusCode: res.statusCode))
+
+            case "/api/files/rename", "/rename", "/files/rename":
+                let fn = form["filename"] ?? ""
+                let newName = form["new_name"] ?? ""
+                let res = fileService.renameItem(filename: fn, newName: newName, parentPath: form["parent_path"])
+                return jsonResponse(res.payload, status: HTTPResponseStatus(statusCode: res.statusCode))
+
+            case "/api/files/move", "/move", "/files/move":
+                let fn = form["filename"] ?? ""
+                let dest = form["destination"] ?? ""
+                let srcParent = form["source_path"] ?? form["parent_path"]
+                let res = fileService.moveItem(filename: fn, destination: dest, sourcePath: srcParent)
+                return jsonResponse(res.payload, status: HTTPResponseStatus(statusCode: res.statusCode))
+
+            case "/api/files/delete":
+                let fn = form["filename"] ?? ""
+                let res = fileService.deleteFile(filename: fn, parentPath: form["parent_path"])
+                return jsonResponse(res.payload, status: HTTPResponseStatus(statusCode: res.statusCode))
+
+            case "/clear", "/api/files/clear":
+                let res = fileService.clearAll()
+                return jsonResponse(res.payload, status: HTTPResponseStatus(statusCode: res.statusCode))
+
+            case "/api/files/download-zip", "/download-zip":
+                return serveBatchDownloadZip(body: body)
+
+            default:
+                if pathOnly.hasPrefix("/delete/") {
+                    let rawFn = String(pathOnly.dropFirst("/delete/".count))
+                    let fn = rawFn.removingPercentEncoding ?? rawFn
+                    let res = fileService.deleteFile(filename: fn, parentPath: form["parent_path"])
+                    return jsonResponse(res.payload, status: HTTPResponseStatus(statusCode: res.statusCode))
+                }
+                if pathOnly.hasPrefix("/delete-folder/") {
+                    let rawFolder = String(pathOnly.dropFirst("/delete-folder/".count))
+                    let res = fileService.deleteFolder(folderPath: rawFolder)
+                    return jsonResponse(res.payload, status: HTTPResponseStatus(statusCode: res.statusCode))
+                }
+                if pathOnly.hasPrefix("/api/files/") && pathOnly.hasSuffix("/restore") {
+                    let lfId = String(pathOnly.dropFirst("/api/files/".count).dropLast("/restore".count))
+                    return serveVersionRestore(logicalFileId: lfId, body: body)
+                }
+                return jsonError(status: .notFound, message: "Not Found")
+            }
+        }
+
+        return jsonError(status: .methodNotAllowed, message: "Method not allowed")
+    }
+
+    // MARK: - Stage 2 File, Folder & Download Handlers
+
+    private func serveApiFiles() -> RouteResponse {
+        let files = fileService.listRootFiles()
+        let names = files.compactMap { $0["name"] as? String }
+        return jsonResponse([
+            "status": "success",
+            "files": names,
+            "files_data": files,
+            "count": files.count
+        ])
+    }
+
+    private func serveListFolders() -> RouteResponse {
+        let folders = fileService.listFolders()
+        return jsonResponse([
+            "status": "success",
+            "folders": folders
+        ])
+    }
+
+    private func serveDownloadFile(rawPath: String, headers: HTTPHeaders, query: [String: String], headOnly: Bool) -> RouteResponse {
+        let disposition = query["download"] == "1" ? "attachment" : "inline"
+        let rangeHeader = headers.first(name: "Range") ?? headers.first(name: "range")
+        let ifNoneMatch = headers.first(name: "If-None-Match") ?? headers.first(name: "if-none-match")
+        let ifRange = headers.first(name: "If-Range") ?? headers.first(name: "if-range")
+
+        switch fileService.resolveDownload(rawPath: rawPath, rangeHeader: rangeHeader, ifNoneMatch: ifNoneMatch, ifRange: ifRange, disposition: disposition) {
+        case .notFound:
+            return .data(status: .notFound, contentType: "text/plain; charset=utf-8", body: Data("File not found".utf8))
+
+        case .redirectToFolder(let folder):
+            let encoded = folder.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? folder
+            return .data(
+                status: .temporaryRedirect,
+                contentType: "text/plain; charset=utf-8",
+                body: Data(),
+                headers: [("Location", "/download-folder/\(encoded)")]
+            )
+
+        case .notModified(let etag):
+            return .data(
+                status: .notModified,
+                contentType: "application/octet-stream",
+                body: Data(),
+                headers: [("ETag", etag), ("Accept-Ranges", "bytes")]
+            )
+
+        case .invalidRange(let fileSize):
+            return .data(
+                status: .rangeNotSatisfiable,
+                contentType: "text/plain; charset=utf-8",
+                body: Data("Requested range not satisfiable".utf8),
+                headers: [("Content-Range", "bytes */\(fileSize)")]
+            )
+
+        case .full(let url, let safeName, let mimeType, let fileSize, let etag, let disp):
+            let respHeaders = [
+                ("Content-Disposition", "\(disp); filename=\"\(safeName)\""),
+                ("Accept-Ranges", "bytes"),
+                ("ETag", etag),
+                ("Cache-Control", "public, max-age=86400"),
+                ("X-Accel-Buffering", "no")
+            ]
+            if headOnly {
+                return .data(status: .ok, contentType: mimeType, body: Data(), headers: respHeaders + [("Content-Length", "\(fileSize)")])
+            }
+            return .fileRange(status: .ok, contentType: mimeType, url: url, offset: 0, length: fileSize, headers: respHeaders)
+
+        case .partial(let url, let safeName, let mimeType, let fileSize, let start, let end, let etag, let disp):
+            let chunkLen = (end - start) + 1
+            var respHeaders = [
+                ("Content-Range", "bytes \(start)-\(end)/\(fileSize)"),
+                ("Accept-Ranges", "bytes"),
+                ("ETag", etag),
+                ("Cache-Control", "public, max-age=3600"),
+                ("X-Accel-Buffering", "no")
+            ]
+            if disp == "attachment" {
+                respHeaders.append(("Content-Disposition", "attachment; filename=\"\(safeName)\""))
+            }
+            if headOnly {
+                return .data(status: .partialContent, contentType: mimeType, body: Data(), headers: respHeaders + [("Content-Length", "\(chunkLen)")])
+            }
+            return .fileRange(status: .partialContent, contentType: mimeType, url: url, offset: start, length: chunkLen, headers: respHeaders)
         }
     }
 
-    // MARK: - Templates & Static Files
+    private func serveBatchDownloadZip(body: Data) -> RouteResponse {
+        guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let files = json["files"] as? [String] else {
+            return jsonResponse(["error": "Invalid ZIP request payload"], status: .badRequest)
+        }
+        let parentPath = json["parent_path"] as? String
+        guard let result = fileService.buildBatchZip(filenames: files, parentPath: parentPath) else {
+            return jsonResponse(["error": "No valid files found for ZIP download"], status: .notFound)
+        }
+        let attrs = try? FileManager.default.attributesOfItem(atPath: result.zipURL.path)
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        return .fileRange(
+            status: .ok,
+            contentType: "application/zip",
+            url: result.zipURL,
+            offset: 0,
+            length: size,
+            headers: [("Content-Disposition", "attachment; filename=\"\(result.zipName)\"")],
+            deleteAfterSend: result.zipURL
+        )
+    }
+
+    private func serveDownloadAllZip(headOnly: Bool) -> RouteResponse {
+        guard let result = fileService.buildAllFilesZip() else {
+            return jsonResponse(["error": "No files available for download"], status: .notFound)
+        }
+        let attrs = try? FileManager.default.attributesOfItem(atPath: result.zipURL.path)
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        if headOnly {
+            try? FileManager.default.removeItem(at: result.zipURL)
+            return .data(status: .ok, contentType: "application/zip", body: Data(), headers: [("Content-Length", "\(size)")])
+        }
+        return .fileRange(
+            status: .ok,
+            contentType: "application/zip",
+            url: result.zipURL,
+            offset: 0,
+            length: size,
+            headers: [("Content-Disposition", "attachment; filename=\"\(result.zipName)\"")],
+            deleteAfterSend: result.zipURL
+        )
+    }
+
+    private func serveDownloadFolderZip(folderPath: String, headOnly: Bool) -> RouteResponse {
+        guard let result = fileService.buildFolderZip(folderPath: folderPath) else {
+            return jsonResponse(["error": "Folder not found or empty"], status: .notFound)
+        }
+        let attrs = try? FileManager.default.attributesOfItem(atPath: result.zipURL.path)
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        if headOnly {
+            try? FileManager.default.removeItem(at: result.zipURL)
+            return .data(status: .ok, contentType: "application/zip", body: Data(), headers: [("Content-Length", "\(size)")])
+        }
+        return .fileRange(
+            status: .ok,
+            contentType: "application/zip",
+            url: result.zipURL,
+            offset: 0,
+            length: size,
+            headers: [("Content-Disposition", "attachment; filename=\"\(result.zipName)\"")],
+            deleteAfterSend: result.zipURL
+        )
+    }
+
+    // MARK: - Versioning Routes
+
+    private func serveVersionHistory(logicalFileId: String) -> RouteResponse {
+        guard let lf = versionStore.getLogicalFileById(logicalFileId) else {
+            return jsonResponse(["detail": "Logical file not found"], status: .notFound)
+        }
+        let versions = versionStore.getVersionHistory(logicalFileId)
+        return jsonResponse([
+            "status": "success",
+            "logicalFileId": logicalFileId,
+            "displayName": lf.displayName,
+            "folder": lf.folder,
+            "versionCount": lf.versionCount,
+            "versions": versions
+        ])
+    }
+
+    private func serveVersionRestore(logicalFileId: String, body: Data) -> RouteResponse {
+        guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let versionId = json["versionId"] as? String, !versionId.isEmpty else {
+            return jsonResponse(["detail": "Missing versionId in request body"], status: .badRequest)
+        }
+        let (ok, msg) = versionStore.restoreVersion(logicalFileId: logicalFileId, versionId: versionId)
+        if !ok {
+            return jsonResponse(["status": "error", "message": msg], status: .badRequest)
+        }
+        return jsonResponse([
+            "status": "success",
+            "message": msg,
+            "logicalFileId": logicalFileId
+        ])
+    }
+
+    private func serveVersionDownload(logicalFileId: String, versionId: String?, headOnly: Bool) -> RouteResponse {
+        guard let resolved = versionStore.resolveVersionFileURL(logicalFileId: logicalFileId, versionId: versionId) else {
+            return jsonResponse(["detail": "Logical file or version not found"], status: .notFound)
+        }
+        let attrs = try? FileManager.default.attributesOfItem(atPath: resolved.url.path)
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        let headers = [("Content-Disposition", "attachment; filename=\"\(resolved.displayName)\"")]
+        if headOnly {
+            return .data(status: .ok, contentType: resolved.mimeType, body: Data(), headers: headers + [("Content-Length", "\(size)")])
+        }
+        return .fileRange(status: .ok, contentType: resolved.mimeType, url: resolved.url, offset: 0, length: size, headers: headers)
+    }
+
+    // MARK: - Stage 1 Templates, Static & System Routes
 
     private func serveTemplate(_ name: String, context: TemplateRenderer.Context, headOnly: Bool) -> RouteResponse {
         do {
@@ -131,8 +421,6 @@ public final class Router: @unchecked Sendable {
         return .file(status: .ok, contentType: mime, url: candidate, size: size, headers: headers)
     }
 
-    // MARK: - API Endpoints (Python Backend Contract)
-
     private func serveServerStatus(headers: HTTPHeaders) -> RouteResponse {
         let net = networkProvider()
         let port = portProvider()
@@ -181,7 +469,7 @@ public final class Router: @unchecked Sendable {
 
     private func servePlatformStatus() -> RouteResponse {
         let physMemMB = Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024))
-        let payload: [String: Any] = [
+        return jsonResponse([
             "status": "success",
             "platform_info": [
                 "platform": "ios",
@@ -191,8 +479,7 @@ public final class Router: @unchecked Sendable {
                 "memory_mb": physMemMB,
                 "lightweight_mode": true
             ]
-        ]
-        return jsonResponse(payload)
+        ])
     }
 
     private func serveNetworkInfo() -> RouteResponse {
@@ -203,7 +490,7 @@ public final class Router: @unchecked Sendable {
         let baseURL = "http://\(ip):\(port)"
         let mdnsURL = "http://Lanvan.local:\(port)"
 
-        let payload: [String: Any] = [
+        return jsonResponse([
             "status": "success",
             "lan_ip": net.ipAddress as Any,
             "lan_ip_url": baseURL,
@@ -222,8 +509,7 @@ public final class Router: @unchecked Sendable {
             "platform": "ios",
             "server_generation": gen,
             "server_status": "RUNNING"
-        ]
-        return jsonResponse(payload)
+        ])
     }
 
     private func serveIOSCheck(headers: HTTPHeaders) -> RouteResponse {
@@ -231,15 +517,14 @@ public final class Router: @unchecked Sendable {
         let host = headers.first(name: "host") ?? ""
         let isIOSClient = ua.contains("iphone") || ua.contains("ipad") || ua.contains("ipod")
         let isSafari = ua.contains("safari") && !ua.contains("chrome") && !ua.contains("crios")
-        let payload: [String: Any] = [
+        return jsonResponse([
             "is_ios": isIOSClient,
             "device_type": isIOSClient ? (ua.contains("ipad") ? "iPad" : "iPhone") : "other",
             "is_safari": isSafari,
             "current_protocol": "http",
             "current_host": host,
             "suggestions": []
-        ]
-        return jsonResponse(payload)
+        ])
     }
 
     private func serveMDNSInfo() -> RouteResponse {
@@ -265,7 +550,59 @@ public final class Router: @unchecked Sendable {
         ])
     }
 
-    // MARK: - Helpers
+    // MARK: - Form & Query Parsing Helpers
+
+    private static func parseRequestFields(headers: HTTPHeaders, body: Data) -> [String: String] {
+        guard !body.isEmpty else { return [:] }
+        let contentType = (headers.first(name: "content-type") ?? "").lowercased()
+
+        if contentType.contains("multipart/form-data"),
+           let boundaryRange = contentType.range(of: "boundary=") {
+            var boundary = String(contentType[boundaryRange.upperBound...])
+            if let semi = boundary.firstIndex(of: ";") {
+                boundary = String(boundary[..<semi])
+            }
+            boundary = boundary.trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
+            return parseMultipartFields(body: body, boundary: boundary)
+        }
+
+        if let text = String(data: body, encoding: .utf8) {
+            return parseFormURLEncoded(text)
+        }
+        return [:]
+    }
+
+    private static func parseFormURLEncoded(_ text: String) -> [String: String] {
+        var result: [String: String] = [:]
+        for pair in text.split(separator: "&") {
+            let kv = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard kv.count == 2 else { continue }
+            let k = String(kv[0]).replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? String(kv[0])
+            let v = String(kv[1]).replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? String(kv[1])
+            result[k] = v
+        }
+        return result
+    }
+
+    private static func parseMultipartFields(body: Data, boundary: String) -> [String: String] {
+        guard let raw = String(data: body, encoding: .utf8) else { return [:] }
+        var result: [String: String] = [:]
+        let parts = raw.components(separatedBy: "--\(boundary)")
+        for part in parts {
+            guard let headerEnd = part.range(of: "\r\n\r\n") else { continue }
+            let headerSection = String(part[..<headerEnd.lowerBound])
+            var value = String(part[headerEnd.upperBound...])
+            if value.hasSuffix("\r\n") {
+                value.removeLast(2)
+            }
+            if let nameMatch = headerSection.range(of: #"name="([^"]+)""#, options: .regularExpression) {
+                let matched = String(headerSection[nameMatch])
+                let name = String(matched.dropFirst(6).dropLast(1))
+                result[name] = value
+            }
+        }
+        return result
+    }
 
     private func jsonResponse(_ object: [String: Any], status: HTTPResponseStatus = .ok) -> RouteResponse {
         let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
@@ -291,6 +628,10 @@ public final class Router: @unchecked Sendable {
         case "woff2": return "font/woff2"
         case "woff": return "font/woff"
         case "ttf": return "font/ttf"
+        case "mp4", "m4v": return "video/mp4"
+        case "mov": return "video/quicktime"
+        case "pdf": return "application/pdf"
+        case "zip": return "application/zip"
         default: return "application/octet-stream"
         }
     }

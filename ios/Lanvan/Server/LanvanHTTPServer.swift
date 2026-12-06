@@ -38,19 +38,28 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
 
     public let storagePaths: StoragePaths
     public let networkMonitor: NetworkMonitor
+    public let versionStore: VersionStore
+    public let fileService: FileService
 
     private var eventLoopGroup: NIOTSEventLoopGroup?
     private var serverChannel: Channel?
     private var bonjourService: NetService?
     private let stateQueue = DispatchQueue(label: "com.probz.lanvan.server-lifecycle")
+    private let ioQueue = DispatchQueue(label: "com.probz.lanvan.file-io", qos: .userInitiated, attributes: .concurrent)
 
     public init(storagePaths: StoragePaths = StoragePaths(), networkMonitor: NetworkMonitor = NetworkMonitor()) {
         self.storagePaths = storagePaths
         self.networkMonitor = networkMonitor
+        let vStore = VersionStore(storagePaths: storagePaths)
+        self.versionStore = vStore
+        self.fileService = FileService(storagePaths: storagePaths, versionStore: vStore)
     }
 
     public func start(port: Int = 5000, enableBonjour: Bool = true) async throws {
         try storagePaths.ensureDirectoriesExist()
+        ioQueue.async { [versionStore] in
+            versionStore.autoMigrateExistingFiles()
+        }
 
         let alreadyRunning = stateQueue.sync { lifecycleState == .running || lifecycleState == .starting }
         if alreadyRunning { return }
@@ -66,15 +75,18 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
         let router = Router(
             storagePaths: storagePaths,
             templateRenderer: templateRenderer,
+            fileService: fileService,
+            versionStore: versionStore,
             portProvider: { [weak self] in self?.boundPort ?? port },
             generationProvider: { [weak self] in self?.generation ?? 1 },
             networkProvider: { [weak self] in self?.networkMonitor.refreshNow() ?? LanNetworkState(available: false, ipAddress: nil, interfaceName: nil, transport: "NONE", reason: "UNKNOWN") }
         )
 
+        let sharedIOQueue = self.ioQueue
         let bootstrap = NIOTSListenerBootstrap(group: group)
             .childChannelInitializer { channel in
                 channel.pipeline.configureHTTPServerPipeline(withErrorHandling: true).flatMap {
-                    channel.pipeline.addHandler(HTTPServerHandler(router: router))
+                    channel.pipeline.addHandler(HTTPServerHandler(router: router, ioQueue: sharedIOQueue))
                 }
             }
 
