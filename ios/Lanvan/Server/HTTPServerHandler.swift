@@ -5,7 +5,7 @@ import NIOFoundationCompat
 
 /// NIOHTTP1 channel handler that streams `multipart/form-data` bodies directly to disk off the NIO event loop,
 /// dispatches routing/I/O onto `ioQueue`, and streams file responses in bounded 512 KB chunks.
-final class HTTPServerHandler: ChannelInboundHandler {
+final class HTTPServerHandler: ChannelInboundHandler, RemovableChannelHandler {
     typealias InboundIn = HTTPServerRequestPart
     typealias OutboundOut = HTTPServerResponsePart
 

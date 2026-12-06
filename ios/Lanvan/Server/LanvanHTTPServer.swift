@@ -2,6 +2,7 @@ import Foundation
 import Network
 import NIOCore
 import NIOHTTP1
+import NIOWebSocket
 import NIOTransportServices
 
 public enum ServerLifecycleState: String, Sendable {
@@ -39,8 +40,10 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
     public let storagePaths: StoragePaths
     public let networkMonitor: NetworkMonitor
     public let versionStore: VersionStore
+    public let webSocketHub: WebSocketHub
     public let fileService: FileService
     public let uploadAssembler: UploadAssembler
+    public let clipboardStore: ClipboardStore
 
     private var eventLoopGroup: NIOTSEventLoopGroup?
     private var serverChannel: Channel?
@@ -52,9 +55,18 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
         self.storagePaths = storagePaths
         self.networkMonitor = networkMonitor
         let vStore = VersionStore(storagePaths: storagePaths)
+        let wsHub = WebSocketHub()
         self.versionStore = vStore
-        self.fileService = FileService(storagePaths: storagePaths, versionStore: vStore)
-        self.uploadAssembler = UploadAssembler(storagePaths: storagePaths, versionStore: vStore)
+        self.webSocketHub = wsHub
+        self.fileService = FileService(
+            storagePaths: storagePaths,
+            versionStore: vStore,
+            onFileEvent: { [weak wsHub] action, targetDir, path in
+                wsHub?.broadcastFileEvent(action: action, targetDir: targetDir, path: path)
+            }
+        )
+        self.uploadAssembler = UploadAssembler(storagePaths: storagePaths, versionStore: vStore, webSocketHub: wsHub)
+        self.clipboardStore = ClipboardStore(storagePaths: storagePaths, webSocketHub: wsHub)
     }
 
     public func start(port: Int = 5000, enableBonjour: Bool = true) async throws {
@@ -80,6 +92,7 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
             fileService: fileService,
             versionStore: versionStore,
             uploadAssembler: uploadAssembler,
+            clipboardStore: clipboardStore,
             portProvider: { [weak self] in self?.boundPort ?? port },
             generationProvider: { [weak self] in self?.generation ?? 1 },
             networkProvider: { [weak self] in self?.networkMonitor.refreshNow() ?? LanNetworkState(available: false, ipAddress: nil, interfaceName: nil, transport: "NONE", reason: "UNKNOWN") }
@@ -87,10 +100,22 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
 
         let sharedIOQueue = self.ioQueue
         let tempDir = self.storagePaths.tempChunksDir
+        let wsHub = self.webSocketHub
         let bootstrap = NIOTSListenerBootstrap(group: group)
             .childChannelInitializer { channel in
-                channel.pipeline.configureHTTPServerPipeline(withErrorHandling: true).flatMap {
-                    channel.pipeline.addHandler(HTTPServerHandler(router: router, tempChunksDir: tempDir, ioQueue: sharedIOQueue))
+                let httpHandler = HTTPServerHandler(router: router, tempChunksDir: tempDir, ioQueue: sharedIOQueue)
+                let upgrader = wsHub.makeServerUpgrader { upgradedChannel in
+                    _ = upgradedChannel.pipeline.removeHandler(httpHandler)
+                }
+                let upgradeConfig: NIOHTTPServerUpgradeConfiguration = (
+                    upgraders: [upgrader],
+                    completionHandler: { _ in }
+                )
+                return channel.pipeline.configureHTTPServerPipeline(
+                    withServerUpgrade: upgradeConfig,
+                    withErrorHandling: true
+                ).flatMap {
+                    channel.pipeline.addHandler(httpHandler)
                 }
             }
 
@@ -130,6 +155,8 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
             self.bonjourService?.stop()
             self.bonjourService = nil
         }
+
+        await webSocketHub.shutdown()
 
         if let channel = serverChannel {
             try? await channel.close().get()

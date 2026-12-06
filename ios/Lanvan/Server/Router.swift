@@ -23,6 +23,7 @@ public final class Router: @unchecked Sendable {
     private let fileService: FileService
     private let versionStore: VersionStore
     private let uploadAssembler: UploadAssembler
+    private let clipboardStore: ClipboardStore
     private let startTime: Date
     private let portProvider: () -> Int
     private let generationProvider: () -> Int
@@ -34,6 +35,7 @@ public final class Router: @unchecked Sendable {
         fileService: FileService? = nil,
         versionStore: VersionStore? = nil,
         uploadAssembler: UploadAssembler? = nil,
+        clipboardStore: ClipboardStore? = nil,
         startTime: Date = Date(),
         portProvider: @escaping () -> Int,
         generationProvider: @escaping () -> Int,
@@ -45,6 +47,7 @@ public final class Router: @unchecked Sendable {
         self.versionStore = resolvedVersionStore
         self.fileService = fileService ?? FileService(storagePaths: storagePaths, versionStore: resolvedVersionStore)
         self.uploadAssembler = uploadAssembler ?? UploadAssembler(storagePaths: storagePaths, versionStore: resolvedVersionStore)
+        self.clipboardStore = clipboardStore ?? ClipboardStore(storagePaths: storagePaths)
         self.startTime = startTime
         self.portProvider = portProvider
         self.generationProvider = generationProvider
@@ -87,6 +90,10 @@ public final class Router: @unchecked Sendable {
                 return serveApiFiles()
             case "/api/folders":
                 return serveListFolders()
+            case "/api/clipboard":
+                return jsonResponse(clipboardStore.status())
+            case "/api/clipboard/list":
+                return jsonResponse(clipboardStore.listItems())
             case "/api/upload/resume-status":
                 let fn = queryParams["filename"] ?? ""
                 let totalParts = Int(queryParams["total_parts"] ?? "") ?? 0
@@ -104,6 +111,16 @@ public final class Router: @unchecked Sendable {
                 return serveDownloadAllZip(headOnly: method == .HEAD)
             default:
                 break
+            }
+
+            if pathOnly.hasPrefix("/api/clipboard/get/") {
+                let rawId = String(pathOnly.dropFirst("/api/clipboard/get/".count))
+                guard let itemId = Int(rawId) else {
+                    return jsonError(status: .badRequest, message: "Invalid clipboard item id")
+                }
+                let dlFlag = (queryParams["download"] ?? "").lowercased()
+                let isDownload = ["1", "true", "yes"].contains(dlFlag)
+                return serveClipboardGet(itemId: itemId, download: isDownload, headOnly: method == .HEAD)
             }
 
             if pathOnly.hasPrefix("/api/upload/chunk-size/") {
@@ -224,6 +241,15 @@ public final class Router: @unchecked Sendable {
             case "/api/files/download-zip", "/download-zip":
                 return serveBatchDownloadZip(body: body)
 
+            case "/api/clipboard":
+                return serveClipboardAdd(headers: headers, body: body, multipart: multipart, form: form)
+
+            case "/api/clipboard/add":
+                return serveClipboardAdd(headers: headers, body: body, multipart: multipart, form: form)
+
+            case "/api/clipboard/download-zip":
+                return serveClipboardDownloadZip(body: body)
+
             default:
                 if pathOnly.hasPrefix("/delete/") {
                     let rawFn = String(pathOnly.dropFirst("/delete/".count))
@@ -242,6 +268,30 @@ public final class Router: @unchecked Sendable {
                 }
                 return jsonError(status: .notFound, message: "Not Found")
             }
+        }
+
+        if method == .DELETE {
+            if pathOnly == "/api/clipboard/clear" {
+                let res = clipboardStore.clearAll()
+                return jsonResponse(res.payload, status: HTTPResponseStatus(statusCode: res.statusCode))
+            }
+            if pathOnly.hasPrefix("/api/clipboard/remove/") {
+                let rawId = String(pathOnly.dropFirst("/api/clipboard/remove/".count))
+                guard let itemId = Int(rawId) else {
+                    return jsonError(status: .badRequest, message: "Invalid item id")
+                }
+                let res = clipboardStore.deleteItem(id: itemId)
+                return jsonResponse(res.payload, status: HTTPResponseStatus(statusCode: res.statusCode))
+            }
+            if pathOnly.hasPrefix("/api/clipboard/delete/") {
+                let rawId = String(pathOnly.dropFirst("/api/clipboard/delete/".count))
+                guard let itemId = Int(rawId) else {
+                    return jsonError(status: .badRequest, message: "Invalid item id")
+                }
+                let res = clipboardStore.deleteItem(id: itemId)
+                return jsonResponse(res.payload, status: HTTPResponseStatus(statusCode: res.statusCode))
+            }
+            return jsonError(status: .notFound, message: "Not Found")
         }
 
         return jsonError(status: .methodNotAllowed, message: "Method not allowed")
@@ -682,6 +732,96 @@ public final class Router: @unchecked Sendable {
     private func jsonResponse(_ object: [String: Any], status: HTTPResponseStatus = .ok) -> RouteResponse {
         let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
         return .data(status: status, contentType: "application/json; charset=utf-8", body: data)
+    }
+
+    // MARK: - Stage 4 Clipboard HTTP Handlers
+
+    private func serveClipboardAdd(
+        headers: HTTPHeaders,
+        body: Data,
+        multipart: MultipartStreamParser.ParseResult?,
+        form: [String: String]
+    ) -> RouteResponse {
+        if let filePart = multipart?.files.first {
+            for extra in (multipart?.files.dropFirst() ?? []) {
+                try? FileManager.default.removeItem(at: extra.tempURL)
+            }
+            let res = clipboardStore.addFile(filename: filePart.filename, fileURL: filePart.tempURL)
+            return jsonResponse(res.payload, status: HTTPResponseStatus(statusCode: res.statusCode))
+        }
+
+        let ct = (headers.first(name: "content-type") ?? "").lowercased()
+        if ct.contains("application/json"),
+           let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+            if let text = (json["data"] as? String) ?? (json["text"] as? String) {
+                let res = clipboardStore.addText(text)
+                return jsonResponse(res.payload, status: HTTPResponseStatus(statusCode: res.statusCode))
+            }
+            return jsonError(status: .badRequest, message: "JSON clipboard writes must include a text 'data' field")
+        }
+
+        if let text = form["data"] ?? form["text"], !text.isEmpty {
+            let res = clipboardStore.addText(text)
+            return jsonResponse(res.payload, status: HTTPResponseStatus(statusCode: res.statusCode))
+        }
+
+        return jsonError(status: .badRequest, message: "No content provided")
+    }
+
+    private func serveClipboardGet(itemId: Int, download: Bool, headOnly: Bool) -> RouteResponse {
+        switch clipboardStore.getItem(id: itemId, download: download) {
+        case .notFound:
+            return jsonError(status: .notFound, message: "Clipboard item not found")
+        case .json(let payload):
+            return jsonResponse(payload)
+        case .download(let data, let filename, let mimeType, let disposition):
+            let encoded = filename.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? filename
+            let headers = [
+                ("Content-Disposition", "\(disposition); filename=\"\(filename)\"; filename*=UTF-8''\(encoded)"),
+                ("Content-Length", "\(data.count)")
+            ]
+            if headOnly {
+                return .data(status: .ok, contentType: mimeType, body: Data(), headers: headers)
+            }
+            return .data(status: .ok, contentType: mimeType, body: data, headers: headers)
+        }
+    }
+
+    private func serveClipboardDownloadZip(body: Data) -> RouteResponse {
+        guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let rawIds = json["item_ids"] as? [Any], !rawIds.isEmpty else {
+            return jsonError(status: .badRequest, message: "No item_ids provided")
+        }
+        let ids: [Int] = rawIds.compactMap { val in
+            if let i = val as? Int { return i }
+            if let s = val as? String { return Int(s) }
+            return nil
+        }
+        guard !ids.isEmpty else {
+            return jsonError(status: .badRequest, message: "Invalid item_ids")
+        }
+
+        switch clipboardStore.downloadZip(itemIds: ids) {
+        case .badRequest(let msg):
+            return jsonError(status: .badRequest, message: msg)
+        case .notFound(let msg):
+            return jsonError(status: .notFound, message: msg)
+        case .failure(let msg):
+            return jsonError(status: .internalServerError, message: msg)
+        case .archive(let zipURL, let size):
+            let headers = [
+                ("Content-Disposition", "attachment; filename=\"clipboard_selection.zip\"; filename*=UTF-8''clipboard_selection.zip")
+            ]
+            return .fileRange(
+                status: .ok,
+                contentType: "application/zip",
+                url: zipURL,
+                offset: 0,
+                length: size,
+                headers: headers,
+                deleteAfterSend: zipURL
+            )
+        }
     }
 
     private func jsonError(status: HTTPResponseStatus, message: String) -> RouteResponse {

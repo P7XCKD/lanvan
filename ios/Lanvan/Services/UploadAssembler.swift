@@ -23,12 +23,14 @@ public struct ResolvedUploadDestination: Sendable {
 public final class UploadAssembler: @unchecked Sendable {
     public let storagePaths: StoragePaths
     public let versionStore: VersionStore
+    private let webSocketHub: WebSocketHub?
     private let lock = NSRecursiveLock()
     private let maxSessionIdleSeconds: Double = 900
 
-    public init(storagePaths: StoragePaths, versionStore: VersionStore) {
+    public init(storagePaths: StoragePaths, versionStore: VersionStore, webSocketHub: WebSocketHub? = nil) {
         self.storagePaths = storagePaths
         self.versionStore = versionStore
+        self.webSocketHub = webSocketHub
     }
 
     // MARK: - Path Resolution (Matches UploadPathResolver)
@@ -232,6 +234,18 @@ public final class UploadAssembler: @unchecked Sendable {
         manifest.updated_at = Date().timeIntervalSince1970
         saveManifest(manifest, chunkPrefix: resolved.chunkPrefix)
 
+        let pct = Double(manifest.received_parts.count) / Double(max(1, manifest.expected_parts)) * 100.0
+        let approxUploaded = min(manifest.total_size > 0 ? manifest.total_size : Int64(manifest.received_parts.count) * chunkSize, Int64(manifest.received_parts.count) * Int64(max(1, manifest.chunk_size)))
+        webSocketHub?.updateUploadProgress(uploadId: resolved.relativePath, progressData: [
+            "status": "uploading",
+            "filename": resolved.filename,
+            "part_number": partNumber,
+            "total_parts": manifest.expected_parts,
+            "progress": pct,
+            "uploaded_size": approxUploaded,
+            "total_size": manifest.total_size
+        ])
+
         let chunkMB = round((Double(chunkSize) / (1024.0 * 1024.0)) * 10.0) / 10.0
         return FileOperationResult(payload: [
             "status": "success",
@@ -408,6 +422,7 @@ public final class UploadAssembler: @unchecked Sendable {
 
         guard committed else {
             try? fm.removeItem(at: stagingURL)
+            webSocketHub?.failUpload(uploadId: resolved.relativePath, message: "Failed to commit assembled file")
             return FileOperationResult(statusCode: 500, payload: ["status": "error", "msg": "Failed to commit assembled file"])
         }
 
@@ -420,6 +435,13 @@ public final class UploadAssembler: @unchecked Sendable {
             FinalizedReceipt(size: actualSize, sha256: actualSHA256, finalized_at: Date().timeIntervalSince1970),
             chunkPrefix: resolved.chunkPrefix
         )
+
+        webSocketHub?.completeUpload(
+            uploadId: resolved.relativePath,
+            finalData: ["status": "success", "filename": resolved.filename],
+            files: [resolved.filename]
+        )
+        webSocketHub?.broadcastFileEvent(action: "upload", targetDir: parentRel, path: resolved.filename)
 
         return FileOperationResult(payload: [
             "status": "success",
@@ -479,6 +501,14 @@ public final class UploadAssembler: @unchecked Sendable {
             ])
         }
 
+        let cleanParent = FileService.cleanParentPath(parentPath)
+        webSocketHub?.notifyFileListUpdated(files: uploadedNames)
+        webSocketHub?.broadcastFileEvent(
+            action: "upload",
+            targetDir: cleanParent,
+            path: uploadedNames.joined(separator: ", ")
+        )
+
         return FileOperationResult(payload: [
             "status": "success",
             "msg": "\(uploadedNames.count) file(s) uploaded via HTTP",
@@ -514,6 +544,8 @@ public final class UploadAssembler: @unchecked Sendable {
             try? fm.removeItem(at: staging)
             deleted += 1
         }
+
+        webSocketHub?.failUpload(uploadId: resolved.relativePath, message: "Upload cancelled")
 
         return FileOperationResult(payload: [
             "status": "success",

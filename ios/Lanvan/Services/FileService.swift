@@ -23,10 +23,16 @@ public enum DownloadResolution: Sendable {
 public final class FileService: @unchecked Sendable {
     public let storagePaths: StoragePaths
     public let versionStore: VersionStore
+    private let onFileEvent: (@Sendable (String, String, String) -> Void)?
 
-    public init(storagePaths: StoragePaths, versionStore: VersionStore) {
+    public init(
+        storagePaths: StoragePaths,
+        versionStore: VersionStore,
+        onFileEvent: (@Sendable (String, String, String) -> Void)? = nil
+    ) {
         self.storagePaths = storagePaths
         self.versionStore = versionStore
+        self.onFileEvent = onFileEvent
     }
 
     // MARK: - Validation & Path Resolution
@@ -261,6 +267,7 @@ public final class FileService: @unchecked Sendable {
 
         do {
             try fm.createDirectory(at: newFolderURL, withIntermediateDirectories: false)
+            onFileEvent?("mkdir", Self.cleanParentPath(parentPath), candidateName)
             return FileOperationResult(payload: [
                 "status": "success",
                 "msg": "Folder '\(candidateName)' created",
@@ -306,6 +313,7 @@ public final class FileService: @unchecked Sendable {
             } else {
                 versionStore.renameLogicalFile(targetDir: parentPath, oldName: safeSource, newName: safeNew)
             }
+            onFileEvent?("rename", Self.cleanParentPath(parentPath), safeNew)
             return FileOperationResult(payload: [
                 "status": "success",
                 "msg": "Renamed to '\(safeNew)'",
@@ -365,6 +373,12 @@ public final class FileService: @unchecked Sendable {
             } else {
                 versionStore.moveLogicalFile(oldDir: sourcePath, newDir: destination, filename: safeName)
             }
+            let cleanDest = Self.cleanParentPath(destination)
+            let cleanSrc = Self.cleanParentPath(sourcePath)
+            onFileEvent?("move", cleanDest, safeName)
+            if cleanSrc != cleanDest {
+                onFileEvent?("delete", cleanSrc, safeName)
+            }
             return FileOperationResult(payload: [
                 "status": "success",
                 "msg": "Moved '\(safeName)'"
@@ -396,6 +410,7 @@ public final class FileService: @unchecked Sendable {
             if fm.fileExists(atPath: targetURL.path) {
                 try fm.removeItem(at: targetURL)
             }
+            onFileEvent?("delete", Self.cleanParentPath(parentPath), safeName)
             return FileOperationResult(payload: ["status": "success", "msg": "File deleted successfully"])
         } catch {
             return FileOperationResult(statusCode: 500, payload: ["status": "error", "msg": "Failed to delete file: \(error.localizedDescription)"])
@@ -420,6 +435,7 @@ public final class FileService: @unchecked Sendable {
         do {
             try fm.removeItem(at: folderURL)
             versionStore.deleteFolderPrefix(folderPrefix: cleaned)
+            onFileEvent?("delete_folder", cleaned, cleaned)
             return FileOperationResult(payload: ["status": "success", "msg": "Folder deleted"])
         } catch {
             return FileOperationResult(statusCode: 500, payload: ["status": "error", "msg": "Failed to delete folder: \(error.localizedDescription)"])
@@ -430,6 +446,7 @@ public final class FileService: @unchecked Sendable {
         do {
             try storagePaths.clearAllData()
             versionStore.resetAllMetadata()
+            onFileEvent?("clear", "", "")
             return FileOperationResult(payload: [
                 "status": "success",
                 "msg": "All files cleared successfully"
