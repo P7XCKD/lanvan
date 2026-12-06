@@ -22,6 +22,7 @@ public final class Router: @unchecked Sendable {
     private let templateRenderer: TemplateRenderer
     private let fileService: FileService
     private let versionStore: VersionStore
+    private let uploadAssembler: UploadAssembler
     private let startTime: Date
     private let portProvider: () -> Int
     private let generationProvider: () -> Int
@@ -32,6 +33,7 @@ public final class Router: @unchecked Sendable {
         templateRenderer: TemplateRenderer,
         fileService: FileService? = nil,
         versionStore: VersionStore? = nil,
+        uploadAssembler: UploadAssembler? = nil,
         startTime: Date = Date(),
         portProvider: @escaping () -> Int,
         generationProvider: @escaping () -> Int,
@@ -42,13 +44,20 @@ public final class Router: @unchecked Sendable {
         let resolvedVersionStore = versionStore ?? VersionStore(storagePaths: storagePaths)
         self.versionStore = resolvedVersionStore
         self.fileService = fileService ?? FileService(storagePaths: storagePaths, versionStore: resolvedVersionStore)
+        self.uploadAssembler = uploadAssembler ?? UploadAssembler(storagePaths: storagePaths, versionStore: resolvedVersionStore)
         self.startTime = startTime
         self.portProvider = portProvider
         self.generationProvider = generationProvider
         self.networkProvider = networkProvider
     }
 
-    public func handle(method: HTTPMethod, uri: String, headers: HTTPHeaders, body: Data = Data()) -> RouteResponse {
+    public func handle(
+        method: HTTPMethod,
+        uri: String,
+        headers: HTTPHeaders,
+        body: Data = Data(),
+        multipart: MultipartStreamParser.ParseResult? = nil
+    ) -> RouteResponse {
         let parts = uri.split(separator: "?", maxSplits: 1)
         let pathOnly = parts.first.map(String.init) ?? "/"
         let queryString = parts.count > 1 ? String(parts[1]) : ""
@@ -78,10 +87,29 @@ public final class Router: @unchecked Sendable {
                 return serveApiFiles()
             case "/api/folders":
                 return serveListFolders()
+            case "/api/upload/resume-status":
+                let fn = queryParams["filename"] ?? ""
+                let totalParts = Int(queryParams["total_parts"] ?? "") ?? 0
+                let fileSize = Int64(queryParams["file_size"] ?? "") ?? 0
+                let chunkSize = Int(queryParams["chunk_size"] ?? "") ?? 0
+                let payload = uploadAssembler.getResumeStatus(
+                    filename: fn,
+                    totalParts: totalParts,
+                    fileSize: fileSize,
+                    chunkSize: chunkSize,
+                    parentPath: queryParams["parent_path"]
+                )
+                return jsonResponse(payload)
             case "/download-all":
                 return serveDownloadAllZip(headOnly: method == .HEAD)
             default:
                 break
+            }
+
+            if pathOnly.hasPrefix("/api/upload/chunk-size/") {
+                let rawSize = String(pathOnly.dropFirst("/api/upload/chunk-size/".count))
+                let sizeVal = Int64(rawSize) ?? 0
+                return jsonResponse(uploadAssembler.getOptimalChunkSizeResponse(fileSize: sizeVal))
             }
 
             if pathOnly.hasPrefix("/static/") {
@@ -116,9 +144,56 @@ public final class Router: @unchecked Sendable {
         }
 
         if method == .POST {
-            let form = Self.parseRequestFields(headers: headers, body: body)
+            let form = multipart?.fields ?? Self.parseRequestFields(headers: headers, body: body)
 
             switch pathOnly {
+            case "/upload", "/upload-auto":
+                let parts = multipart?.files ?? []
+                let res = uploadAssembler.commitDirectUploads(uploadedParts: parts, parentPath: form["parent_path"])
+                return jsonResponse(res.payload, status: HTTPResponseStatus(statusCode: res.statusCode))
+
+            case "/upload_chunk":
+                guard let chunkPart = multipart?.files.first else {
+                    return jsonError(status: .badRequest, message: "Missing chunk file")
+                }
+                for extra in (multipart?.files.dropFirst() ?? []) {
+                    try? FileManager.default.removeItem(at: extra.tempURL)
+                }
+                let fn = form["filename"] ?? chunkPart.filename
+                let partNum = Int(form["part_number"] ?? "") ?? 0
+                let totalParts = Int(form["total_parts"] ?? "")
+                let fileSize = Int64(form["file_size"] ?? "")
+                let chunkSizeParam = Int(form["chunk_size"] ?? "")
+                let res = uploadAssembler.handleUploadChunk(
+                    tempChunkURL: chunkPart.tempURL,
+                    chunkSize: chunkPart.byteCount,
+                    filename: fn,
+                    partNumber: partNum,
+                    totalParts: totalParts,
+                    parentPath: form["parent_path"],
+                    fileSize: fileSize,
+                    chunkSizeParam: chunkSizeParam
+                )
+                return jsonResponse(res.payload, status: HTTPResponseStatus(statusCode: res.statusCode))
+
+            case "/finalize_upload":
+                let fn = form["filename"] ?? ""
+                let totalParts = Int(form["total_parts"] ?? "") ?? 0
+                let expectedSize = Int64(form["expected_size"] ?? "")
+                let expectedSHA256 = form["expected_sha256"]
+                let res = uploadAssembler.finalizeUpload(
+                    filename: fn,
+                    totalParts: totalParts,
+                    parentPath: form["parent_path"],
+                    expectedSize: expectedSize,
+                    expectedSHA256: expectedSHA256
+                )
+                return jsonResponse(res.payload, status: HTTPResponseStatus(statusCode: res.statusCode))
+
+            case "/api/cancel-upload", "/cancel-upload":
+                let res = uploadAssembler.cancelUpload(filename: form["filename"] ?? "", parentPath: form["parent_path"])
+                return jsonResponse(res.payload, status: HTTPResponseStatus(statusCode: res.statusCode))
+
             case "/api/files/mkdir", "/mkdir", "/files/mkdir":
                 let name = form["folder_name"] ?? ""
                 let res = fileService.createFolder(name: name, parentPath: form["parent_path"])

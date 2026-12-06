@@ -40,6 +40,7 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
     public let networkMonitor: NetworkMonitor
     public let versionStore: VersionStore
     public let fileService: FileService
+    public let uploadAssembler: UploadAssembler
 
     private var eventLoopGroup: NIOTSEventLoopGroup?
     private var serverChannel: Channel?
@@ -53,6 +54,7 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
         let vStore = VersionStore(storagePaths: storagePaths)
         self.versionStore = vStore
         self.fileService = FileService(storagePaths: storagePaths, versionStore: vStore)
+        self.uploadAssembler = UploadAssembler(storagePaths: storagePaths, versionStore: vStore)
     }
 
     public func start(port: Int = 5000, enableBonjour: Bool = true) async throws {
@@ -77,16 +79,18 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
             templateRenderer: templateRenderer,
             fileService: fileService,
             versionStore: versionStore,
+            uploadAssembler: uploadAssembler,
             portProvider: { [weak self] in self?.boundPort ?? port },
             generationProvider: { [weak self] in self?.generation ?? 1 },
             networkProvider: { [weak self] in self?.networkMonitor.refreshNow() ?? LanNetworkState(available: false, ipAddress: nil, interfaceName: nil, transport: "NONE", reason: "UNKNOWN") }
         )
 
         let sharedIOQueue = self.ioQueue
+        let tempDir = self.storagePaths.tempChunksDir
         let bootstrap = NIOTSListenerBootstrap(group: group)
             .childChannelInitializer { channel in
                 channel.pipeline.configureHTTPServerPipeline(withErrorHandling: true).flatMap {
-                    channel.pipeline.addHandler(HTTPServerHandler(router: router, ioQueue: sharedIOQueue))
+                    channel.pipeline.addHandler(HTTPServerHandler(router: router, tempChunksDir: tempDir, ioQueue: sharedIOQueue))
                 }
             }
 
