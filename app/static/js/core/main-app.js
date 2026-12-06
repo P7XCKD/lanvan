@@ -478,7 +478,9 @@ function initUploadWebSocket() {
     uploadWs = new WebSocket(wsUrl);
 
     uploadWs.onopen = function () {
-      console.log('[WS UPLOAD] 🟢 Connected to Upload Status WebSocket');
+      if (window.Logger && window.Logger.logWebSocket) {
+        window.Logger.logWebSocket('Connected', 'upload_status', 'CONNECTED');
+      }
       uploadWsBackoffDelay = 1000;
       if (uploadWsReconnectTimer) {
         clearTimeout(uploadWsReconnectTimer);
@@ -493,7 +495,9 @@ function initUploadWebSocket() {
           window.__lanvanTimelineTracker.recordEvent("wsEvent", "uploadWs: " + payload.type);
         }
         if (payload.type === 'file_list_updated' || payload.type === 'upload_complete') {
-          console.log('[WS UPLOAD] 🔄 Received real-time sync event across devices:', payload);
+          if (window.Logger && window.Logger.logWebSocket) {
+            window.Logger.logWebSocket('Event received', 'upload_status', 'SUCCESS', (payload.type || 'SYNC').toUpperCase());
+          }
           if (typeof window.requestSafeVisibleFilesRefresh === 'function') {
             window.requestSafeVisibleFilesRefresh(120);
           } else if (typeof refreshFileList === 'function') {
@@ -505,6 +509,9 @@ function initUploadWebSocket() {
 
     uploadWs.onclose = function () {
       uploadWs = null;
+      if (window.Logger && window.Logger.logWebSocket) {
+        window.Logger.logWebSocket('Disconnected', 'upload_status', 'DISCONNECTED');
+      }
       if (!uploadWsReconnectTimer) {
         uploadWsBackoffDelay = getNextWsBackoffDelay(uploadWsBackoffDelay);
         uploadWsReconnectTimer = setTimeout(initUploadWebSocket, uploadWsBackoffDelay);
@@ -540,7 +547,9 @@ function initFileEventsWebSocket() {
     fileEventsWs = new WebSocket(wsUrl);
 
     fileEventsWs.onopen = function () {
-      console.log('[WS FILE EVENTS] 🟢 Connected to Cross-Device Real-Time File Sync');
+      if (window.Logger && window.Logger.logWebSocket) {
+        window.Logger.logWebSocket('Connected', 'file_events', 'CONNECTED');
+      }
       fileEventsWsBackoffDelay = 1000;
       if (fileEventsWsReconnectTimer) {
         clearTimeout(fileEventsWsReconnectTimer);
@@ -555,14 +564,14 @@ function initFileEventsWebSocket() {
           window.__lanvanTimelineTracker.recordEvent("wsEvent", "fileEventsWs: " + payload.type);
         }
         if (payload.type === 'file_change') {
-          console.log('[WS FILE EVENTS] ⚡ Real-time file system mutation event received across devices:', payload);
-          console.log("[TRACE] WebSocket event | action: '" + payload.action + "' | target_dir: '" + payload.target_dir + "' | path: '" + payload.path + "'");
+          if (window.Logger && window.Logger.logWebSocket) {
+            window.Logger.logWebSocket('Event received', 'file_events', 'SUCCESS', (payload.action || 'file_change').toUpperCase());
+          }
           var wsFolder = (typeof window.getCurrentFolderPath === 'function') ? window.getCurrentFolderPath() : (window.currentFolderPath || '');
           var wsName = payload.path || '';
           var wsIdentity = (typeof window.getCanonicalIdentity === 'function')
             ? window.getCanonicalIdentity(payload.target_dir || '', wsName)
             : wsName;
-          console.log('[REAL WS RECEIVE] timestamp=' + new Date().toISOString() + ' action=' + payload.action + ' target_dir=' + (payload.target_dir || '') + ' path=' + (payload.path || '') + ' filename=' + wsName + ' canonicalIdentity=' + wsIdentity);
           if (typeof window.__lanvanForensicEmit === 'function') {
             window.__lanvanForensicEmit('websocket_receive', payload.action || 'file_change', {
               folder: wsFolder,
@@ -593,8 +602,6 @@ function initFileEventsWebSocket() {
               var afterSnap = (typeof window.__lanvanForensicSnapshotRepoCache === 'function')
                 ? window.__lanvanForensicSnapshotRepoCache('AFTER')
                 : null;
-              console.log('[REAL WS APPLY] repository cache modified=' + (beforeSnap && afterSnap ? JSON.stringify(beforeSnap) !== JSON.stringify(afterSnap) : 'unknown') +
-                ' folder invalidated=' + (payload.target_dir || '') + ' item removed=' + (payload.path || ''));
               if (typeof window.__lanvanForensicEmit === 'function') {
                 window.__lanvanForensicEmit('websocket_apply', payload.action || 'file_change', {
                   folder: wsFolder,
@@ -2391,94 +2398,142 @@ async function uploadLargeFileChunked(uploadItem) {
     const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
 
     uploadItem.totalChunks = totalChunks;
-    if (uploadItem.uploadedChunks === undefined || uploadItem.status === 'PAUSED') {
-      uploadItem.uploadedChunks = uploadItem.uploadedChunks || 0;
-    } else {
-      uploadItem.uploadedChunks = 0;
-    }
     uploadItem.status = 'UPLOADING';
-
-    var startChunk = 0;
-    if (uploadItem.currentChunkIndex !== undefined && uploadItem.currentChunkIndex > 0) {
-      startChunk = uploadItem.currentChunkIndex;
-    }
-    uploadItem.currentChunkIndex = startChunk;
     uploadItem.adaptiveChunkSize = CHUNK_SIZE;
     uploadItem.systemOptimized = chunkData.status === 'success';
+    uploadItem.activeXhrs = new Set();
 
-    window.log.debug(`Starting adaptive chunked upload: ${totalChunks} chunks of ${(CHUNK_SIZE / 1024 / 1024).toFixed(2)}MB each`);
+    let parentPath = typeof window.getItemFolder === "function" ? window.getItemFolder(uploadItem) : (uploadItem.targetDir || "");
+    if (parentPath.startsWith("Home/")) parentPath = parentPath.substring(5);
+    else if (parentPath === "Home") parentPath = "";
 
-    // Upload chunks sequentially
-    for (let chunkIndex = startChunk; chunkIndex < totalChunks; chunkIndex++) {
-      // Update current chunk index
-      uploadItem.currentChunkIndex = chunkIndex;
-
-      // Check if upload was cancelled before starting each chunk
-      if (uploadItem.status === 'CANCELLED') {
-        console.log(` Upload cancelled at chunk ${chunkIndex + 1}`);
-        return;
-      }
-
-      const start = chunkIndex * CHUNK_SIZE;
-      const end = Math.min(start + CHUNK_SIZE, file.size);
-      const chunk = file.slice(start, end);
-
-      // Create form data for chunk
-      const formData = new FormData();
-      formData.append('chunk', chunk);
-      formData.append('filename', file.name);
-      formData.append('part_number', (chunkIndex + 1).toString());
-      formData.append('total_parts', totalChunks.toString());
-      let parentPath = typeof window.getItemFolder === "function" ? window.getItemFolder(uploadItem) : (uploadItem.targetDir || "");
-      if (parentPath.startsWith("Home/")) parentPath = parentPath.substring(5);
-      else if (parentPath === "Home") parentPath = "";
-      if (parentPath) {
-        formData.append('parent_path', parentPath);
-      }
-      if (chunkIndex === 0) {
-        console.log("%c[LANVAN CHUNK] 📦 Starting Chunked Upload: '%s' (%s MB) -> Destination: '%s'", "color:#3b82f6; font-weight:bold; font-size:12px;", file.name, (file.size / (1024 * 1024)).toFixed(1), parentPath || "Home (Root)");
-      }
-
-      // Upload chunk with XMLHttpRequest for progress tracking
-      const success = await uploadChunkWithProgress(uploadItem, formData, chunkIndex, totalChunks);
-
-      // Check again if paused during the chunk upload
-      if (uploadItem.status === 'PAUSED') {
-        console.log(`⏸ Upload paused during chunk ${chunkIndex + 1} upload`);
-        return;
-      }
-
-      if (!success) {
-        // Only set error if not paused/cancelled
-        if (uploadItem.status === 'UPLOADING') {
-          uploadItem.status = 'FAILED';
-          uploadItem.error = `Failed to upload chunk ${chunkIndex + 1}`;
-          updateUploadItem(uploadItem);
-          showToast(` Chunk upload failed: ${uploadItem.fileName} (chunk ${chunkIndex + 1})`, 5000);
+    // Query server manifest so interrupted >3GB uploads resume without restarting from 0
+    const receivedSet = new Set();
+    try {
+      const resumeParams = new URLSearchParams({
+        filename: file.name,
+        total_parts: String(totalChunks),
+        file_size: String(file.size),
+        chunk_size: String(CHUNK_SIZE),
+      });
+      if (parentPath) resumeParams.set('parent_path', parentPath);
+      const resumeRes = await fetch(`/api/upload/resume-status?${resumeParams.toString()}`);
+      if (resumeRes.ok) {
+        const resumeInfo = await resumeRes.json();
+        if (resumeInfo && resumeInfo.resumable && Array.isArray(resumeInfo.received_parts)) {
+          resumeInfo.received_parts.forEach((p) => receivedSet.add(p));
         }
-        return;
       }
+    } catch (resumeErr) {
+      // Non-fatal: fall back to uploading from start
+    }
 
-      uploadItem.uploadedChunks = chunkIndex + 1;
-
-      // Update progress based on chunks uploaded with accurate speed calculation
-      const progress = ((chunkIndex + 1) / totalChunks) * 100;
-      uploadItem.progress = progress;
-      uploadItem.lastProgressUpdate = Date.now(); // Track for safety net
-      uploadItem.uploadedBytes = Math.min(end, file.size);
-
-      // Start safety net for active uploads
-      startProgressUpdateSafetyNet();
-
-      //  Calculate speed for chunked uploads using adjusted timing
-      const effectiveStartTime = uploadItem.resumeAdjustedStartTime || uploadItem.startTime;
-      const elapsed = (Date.now() - effectiveStartTime) / 1000;
-      if (elapsed > 0) {
-        uploadItem.speed = uploadItem.uploadedBytes / elapsed; // bytes per second (excludes paused time)
-        uploadItem.timeRemaining = uploadItem.speed > 0 ? (file.size - uploadItem.uploadedBytes) / uploadItem.speed : 0;
+    const pendingIndices = [];
+    for (let idx = 0; idx < totalChunks; idx++) {
+      if (!receivedSet.has(idx + 1)) {
+        pendingIndices.push(idx);
       }
+    }
 
+    let completedChunks = totalChunks - pendingIndices.length;
+    uploadItem.uploadedChunks = completedChunks;
+    uploadItem.uploadedBytes = Math.min(completedChunks * CHUNK_SIZE, file.size);
+    uploadItem.progress = (completedChunks / totalChunks) * 100;
+    if (completedChunks > 0) {
       updateUploadItem(uploadItem);
+    }
+
+    const isLowMem = !!(chunkData.system_info && chunkData.system_info.is_low_memory);
+    const isAndroid = !!(chunkData.system_info && chunkData.system_info.platform === 'android');
+    const CONCURRENCY = isLowMem ? 1 : (isAndroid ? 2 : 3);
+    const MAX_CHUNK_RETRIES = 3;
+
+    window.log.debug(`Starting adaptive chunked upload: ${totalChunks} chunks (${pendingIndices.length} remaining, concurrency=${CONCURRENCY})`);
+
+    let nextQueuePos = 0;
+    let fatalErrorMsg = null;
+
+    async function uploadWorker() {
+      while (nextQueuePos < pendingIndices.length) {
+        if (fatalErrorMsg || uploadItem.status === 'CANCELLED' || uploadItem.status === 'PAUSED') {
+          return;
+        }
+        const chunkIndex = pendingIndices[nextQueuePos++];
+        uploadItem.currentChunkIndex = chunkIndex;
+
+        const start = chunkIndex * CHUNK_SIZE;
+        const end = Math.min(start + CHUNK_SIZE, file.size);
+        const chunk = file.slice(start, end);
+
+        let chunkOk = false;
+        for (let attempt = 0; attempt <= MAX_CHUNK_RETRIES; attempt++) {
+          if (uploadItem.status === 'CANCELLED' || uploadItem.status === 'PAUSED') {
+            return;
+          }
+          const formData = new FormData();
+          formData.append('chunk', chunk);
+          formData.append('filename', file.name);
+          formData.append('part_number', (chunkIndex + 1).toString());
+          formData.append('total_parts', totalChunks.toString());
+          formData.append('file_size', file.size.toString());
+          formData.append('chunk_size', CHUNK_SIZE.toString());
+          if (parentPath) {
+            formData.append('parent_path', parentPath);
+          }
+
+          chunkOk = await uploadChunkWithProgress(uploadItem, formData, chunkIndex, totalChunks);
+          if (chunkOk) break;
+          if (uploadItem.status === 'PAUSED' || uploadItem.status === 'CANCELLED') return;
+
+          if (attempt < MAX_CHUNK_RETRIES) {
+            const backoffMs = 500 * Math.pow(2, attempt);
+            await new Promise((r) => setTimeout(r, backoffMs));
+          }
+        }
+
+        if (!chunkOk) {
+          fatalErrorMsg = `Failed to upload chunk ${chunkIndex + 1}`;
+          return;
+        }
+
+        completedChunks++;
+        uploadItem.uploadedChunks = completedChunks;
+        uploadItem.progress = (completedChunks / totalChunks) * 100;
+        uploadItem.lastProgressUpdate = Date.now();
+        uploadItem.uploadedBytes = Math.min(completedChunks * CHUNK_SIZE, file.size);
+
+        startProgressUpdateSafetyNet();
+
+        const effectiveStartTime = uploadItem.resumeAdjustedStartTime || uploadItem.startTime;
+        const elapsed = (Date.now() - effectiveStartTime) / 1000;
+        if (elapsed > 0) {
+          uploadItem.speed = uploadItem.uploadedBytes / elapsed;
+          uploadItem.timeRemaining = uploadItem.speed > 0 ? (file.size - uploadItem.uploadedBytes) / uploadItem.speed : 0;
+        }
+
+        updateUploadItem(uploadItem);
+      }
+    }
+
+    const workers = [];
+    const workerCount = Math.min(CONCURRENCY, Math.max(1, pendingIndices.length));
+    for (let w = 0; w < workerCount; w++) {
+      workers.push(uploadWorker());
+    }
+    await Promise.all(workers);
+
+    if (uploadItem.status === 'PAUSED' || uploadItem.status === 'CANCELLED') {
+      return;
+    }
+
+    if (fatalErrorMsg) {
+      if (uploadItem.status === 'UPLOADING') {
+        uploadItem.status = 'FAILED';
+        uploadItem.error = fatalErrorMsg;
+        updateUploadItem(uploadItem);
+        showToast(` Chunk upload failed: ${uploadItem.fileName}`, 5000);
+      }
+      return;
     }
 
     // All chunks uploaded, finalize the file (only if not paused/cancelled)
@@ -2504,11 +2559,13 @@ function uploadChunkWithProgress(uploadItem, formData, chunkIndex, totalChunks) 
   return new Promise((resolve) => {
     const xhr = new XMLHttpRequest();
 
-    // Store xhr for potential cancellation - use unique key for chunked uploads
+    // Store xhr for potential cancellation - track all active XHRs for bounded concurrency
     uploadItem.xhr = xhr;
-    uploadItem.currentXhr = xhr; // Keep separate reference for chunked uploads
+    uploadItem.currentXhr = xhr;
+    if (uploadItem.activeXhrs) uploadItem.activeXhrs.add(xhr);
 
     xhr.addEventListener('load', () => {
+      if (uploadItem.activeXhrs) uploadItem.activeXhrs.delete(xhr);
       if (xhr.status === 200) {
         const currentChunk = chunkIndex + 1;
         if (currentChunk === 1 || currentChunk === totalChunks || currentChunk % 20 === 0) {
@@ -2522,11 +2579,13 @@ function uploadChunkWithProgress(uploadItem, formData, chunkIndex, totalChunks) 
     });
 
     xhr.addEventListener('error', () => {
+      if (uploadItem.activeXhrs) uploadItem.activeXhrs.delete(xhr);
       console.log(` Chunk ${chunkIndex + 1}/${totalChunks} error`);
       resolve(false);
     });
 
     xhr.addEventListener('abort', () => {
+      if (uploadItem.activeXhrs) uploadItem.activeXhrs.delete(xhr);
       console.log(`⏸ Chunk ${chunkIndex + 1}/${totalChunks} aborted`);
       // For aborts (pause), don't treat as failure
       resolve(false);
@@ -2543,6 +2602,7 @@ async function finalizeChunkedUpload(uploadItem) {
   formData.append('filename', uploadItem.file.name);
   formData.append('total_parts', uploadItem.totalChunks.toString());
   formData.append('encrypt', 'false'); // Chunked uploads don't support encryption
+  formData.append('expected_size', uploadItem.file.size.toString());
 
   let parentPath = typeof window.getItemFolder === "function" ? window.getItemFolder(uploadItem) : (uploadItem.targetDir || "");
   if (parentPath.startsWith("Home/")) parentPath = parentPath.substring(5);

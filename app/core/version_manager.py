@@ -231,6 +231,8 @@ class VersionManager:
                     latest_v_id = existing_lf.get("latestVersionId")
                     if latest_v_id and latest_v_id in meta["versions"]:
                         meta["versions"][latest_v_id]["storagePath"] = str(archived_path.relative_to(DATA_DIR)).replace("\\", "/")
+                elif incoming_file_path.exists() and incoming_file_path.resolve() != active_file_path.resolve():
+                    shutil.move(str(incoming_file_path), str(active_file_path))
 
                 # STEP 5: Create new version metadata
                 new_v_id = f"ver_{uuid.uuid4().hex[:12]}"

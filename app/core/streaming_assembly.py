@@ -5,6 +5,7 @@ Clean implementation without duplicate functions
 
 import os
 import sys
+import json
 import time
 import threading
 from pathlib import Path
@@ -13,16 +14,16 @@ from dataclasses import dataclass, field
 
 from app.utils.termux_compat import is_android_environment
 
+from app.core.logger import logger
+
 _TERMUX_MODE = False
 
 try:
-    # Check for Termux environment
     if is_android_environment():
-        print("[!] Termux detected - using ultra-minimal safe mode")
+        logger.info("ANDROID", "Termux environment detected, using safe mode")
         _TERMUX_MODE = True
-
 except Exception as e:
-    print(f"[!] Critical import error - using emergency fallback: {e}")
+    logger.warn("ANDROID", "Critical import fallback", details={"Reason": str(e)})
     _TERMUX_MODE = True
 
 @dataclass
@@ -36,10 +37,12 @@ class StreamingFile:
     completed: bool = False
     error: Optional[str] = None
     total_size: int = 0
+    chunk_size: int = 0
     assembled_size: int = 0
     chunk_data: Dict[int, bytes] = field(default_factory=dict)
     last_assembled_chunk: int = 0
     start_time: float = field(default_factory=time.time)
+    last_activity_time: float = field(default_factory=time.time)
 
 class StreamingChunkAssembler:
     def __init__(self, temp_folder: Path, upload_folder: Path):
@@ -50,36 +53,161 @@ class StreamingChunkAssembler:
         self.monitor_thread = None
         self._last_cleanup_time = time.time()
         self._max_session_age_seconds = 900  # 15 minutes TTL for abandoned sessions
-        self._max_total_chunks_memory = 512 * 1024 * 1024  # 512MB global cap
+        
+        # Dynamic platform-aware assembly memory budget:
+        # Calculate safe memory cap based on environment and available memory
+        if _TERMUX_MODE:
+            # On Android/Termux, dynamically allocate between 64MB and 128MB based on RAM
+            try:
+                from app.utils.termux_compat import get_safe_memory_info
+                mem_info = get_safe_memory_info()
+                avail_bytes = mem_info.get('available', 1024 * 1024 * 1024)
+                # Use at most 10% of available RAM, clamped between 32MB and 128MB
+                self._max_total_chunks_memory = max(32 * 1024 * 1024, min(128 * 1024 * 1024, int(avail_bytes * 0.10)))
+            except Exception:
+                self._max_total_chunks_memory = 64 * 1024 * 1024  # 64MB conservative fallback
+        else:
+            self._max_total_chunks_memory = 512 * 1024 * 1024  # 512MB desktop standard
+            
         self._current_chunks_memory = 0
-        print(f"[STREAM] Streaming assembly initialized ({'Termux mode' if _TERMUX_MODE else 'Full mode'})")
+        logger.info("STORAGE", "Streaming assembly initialized", details={
+            "Mode": "Termux" if _TERMUX_MODE else "Full",
+            "MemoryBudgetMB": round(self._max_total_chunks_memory / (1024 * 1024), 1)
+        })
 
-    def register_file(self, file_id: str, expected_parts: int, filename: str, total_size: int):
-        """Register a file for streaming assembly"""
+    def _manifest_path(self, file_id: str) -> Path:
+        chunk_prefix = file_id.replace("/", "__")
+        return self.temp_folder / f"{chunk_prefix}.manifest.json"
+
+    def _save_manifest(self, file_id: str):
+        sf = self.streaming_files.get(file_id)
+        if not sf:
+            return
+        try:
+            self.temp_folder.mkdir(parents=True, exist_ok=True)
+            manifest = {
+                "file_id": file_id,
+                "filename": sf.filename,
+                "expected_parts": sf.expected_parts,
+                "total_size": sf.total_size,
+                "chunk_size": sf.chunk_size,
+                "last_assembled_chunk": sf.last_assembled_chunk,
+                "temp_path": str(sf.temp_path) if sf.temp_path else None,
+                "final_path": str(sf.final_path) if sf.final_path else None,
+                "updated_at": time.time(),
+            }
+            m_path = self._manifest_path(file_id)
+            tmp_m = m_path.with_suffix(".manifest.tmp")
+            with open(tmp_m, "w", encoding="utf-8") as f:
+                json.dump(manifest, f)
+            tmp_m.replace(m_path)
+        except Exception:
+            pass
+
+    def _remove_manifest(self, file_id: str):
+        try:
+            self._manifest_path(file_id).unlink(missing_ok=True)
+            self._manifest_path(file_id).with_suffix(".manifest.tmp").unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    def _try_rehydrate_from_manifest(self, file_id: str, expected_parts: int, total_size: int = 0, chunk_size: int = 0) -> Optional[StreamingFile]:
+        m_path = self._manifest_path(file_id)
+        if not m_path.exists():
+            return None
+        try:
+            with open(m_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if data.get("expected_parts") != expected_parts:
+                return None
+            if total_size > 0 and data.get("total_size", 0) > 0 and data["total_size"] != total_size:
+                return None
+            if chunk_size > 0 and data.get("chunk_size", 0) > 0 and data["chunk_size"] != chunk_size:
+                return None
+            temp_path_str = data.get("temp_path")
+            final_path_str = data.get("final_path")
+            last_chunk = int(data.get("last_assembled_chunk", 0))
+            temp_p = Path(temp_path_str) if temp_path_str else None
+            if temp_p and not temp_p.exists() and last_chunk > 0:
+                return None
+            sf = StreamingFile(
+                filename=data.get("filename", file_id),
+                expected_parts=expected_parts,
+                total_size=total_size or int(data.get("total_size", 0)),
+                chunk_size=chunk_size or int(data.get("chunk_size", 0)),
+                temp_path=temp_p,
+                final_path=Path(final_path_str) if final_path_str else None,
+                last_assembled_chunk=last_chunk,
+                received_parts=set(range(1, last_chunk + 1)) if last_chunk > 0 else set(),
+            )
+            return sf
+        except Exception:
+            return None
+
+    def get_resume_state(self, file_id: str, expected_parts: int, total_size: int = 0, chunk_size: int = 0) -> Dict:
+        """Return persisted/active received parts for resumable uploads."""
+        sf = self.streaming_files.get(file_id)
+        if not sf:
+            sf = self._try_rehydrate_from_manifest(file_id, expected_parts, total_size, chunk_size)
+            if sf:
+                self.streaming_files[file_id] = sf
+        received = set(sf.received_parts) if sf else set()
+        # Also include any .partN files on disk
+        chunk_prefix = file_id.replace("/", "__")
+        if self.temp_folder.exists():
+            for p_file in self.temp_folder.glob(f"{chunk_prefix}.part*"):
+                try:
+                    part_str = p_file.name.rsplit(".part", 1)[-1]
+                    if part_str.isdigit():
+                        received.add(int(part_str))
+                except Exception:
+                    pass
+        if not received:
+            return {"resumable": False, "received_parts": [], "last_assembled_chunk": 0}
+        return {
+            "resumable": True,
+            "received_parts": sorted(received),
+            "last_assembled_chunk": sf.last_assembled_chunk if sf else 0,
+        }
+
+    def register_file(self, file_id: str, expected_parts: int, filename: str, total_size: int, chunk_size: int = 0):
+        """Register a file for streaming assembly (idempotent & rehydrates from manifest)."""
+        existing = self.streaming_files.get(file_id)
+        if existing and not existing.completed:
+            existing.last_activity_time = time.time()
+            return {"status": "already_registered", "file_id": file_id}
+
+        rehydrated = self._try_rehydrate_from_manifest(file_id, expected_parts, total_size, chunk_size)
+        if rehydrated:
+            self.streaming_files[file_id] = rehydrated
+            logger.info("UPLOAD", "Rehydrated streaming session from manifest", details={"FileID": file_id, "LastChunk": rehydrated.last_assembled_chunk})
+            return {"status": "rehydrated", "file_id": file_id}
+
         streaming_file = StreamingFile(
             filename=filename,
             expected_parts=expected_parts,
-            total_size=total_size
+            total_size=total_size,
+            chunk_size=chunk_size
         )
         self.streaming_files[file_id] = streaming_file
-        print(f"[STREAM] Registered file for streaming: {filename} ({expected_parts} parts, {total_size:,} bytes)")
+        self._save_manifest(file_id)
+        logger.info("UPLOAD", "File registered for streaming", details={"FileID": file_id, "Parts": expected_parts, "Size": total_size})
         return {"status": "registered", "file_id": file_id}
 
     def _cleanup_stale_sessions(self):
-        """Evict streaming sessions that have received no chunks for >15 minutes.
-        This prevents unbounded memory growth from abandoned/refreshed browser uploads."""
         now = time.time()
         stale_ids = []
         for file_id, sf in self.streaming_files.items():
-            age = now - sf.start_time
-            if age > self._max_session_age_seconds and not sf.completed:
+            # Use last_activity_time so long-running >3GB uploads are not evicted while active
+            idle_age = now - sf.last_activity_time
+            if idle_age > self._max_session_age_seconds and not sf.completed:
                 stale_ids.append(file_id)
         
         for file_id in stale_ids:
             self.cleanup(file_id)
         
         if stale_ids:
-            print(f"[STREAM] Evicted {len(stale_ids)} stale streaming sessions (idle > {self._max_session_age_seconds}s)")
+            logger.info("STORAGE", "Evicted stale streaming sessions", details={"EvictedCount": len(stale_ids)})
 
     def add_chunk(self, file_id: str, chunk_number: int, chunk_data: bytes):
         """Add a chunk to the streaming file and attempt real-time assembly"""
@@ -87,45 +215,41 @@ class StreamingChunkAssembler:
             return {"status": "error", "msg": "File not registered"}
         
         streaming_file = self.streaming_files[file_id]
-        
-        # Check global memory cap before accepting new chunk data
+        streaming_file.last_activity_time = time.time()
+
         chunk_len = len(chunk_data)
         if getattr(streaming_file, 'disabled', False) or (self._current_chunks_memory + chunk_len > self._max_total_chunks_memory):
-            print(f"[STREAM] Memory cap ({self._max_total_chunks_memory // 1048576}MB) exceeded or streaming disabled — falling back to disk chunk storage for {file_id}")
+            logger.warn("STORAGE", "Memory cap exceeded, spilling chunk to disk", details={"FileID": file_id, "Chunk": chunk_number})
+            # Spill buffered out-of-order chunks to disk without destroying already-assembled .tmp progress
             streaming_file.disabled = True
-            # Evict in-memory chunks to free RAM
-            freed_bytes = sum(len(d) for d in streaming_file.chunk_data.values())
-            self._current_chunks_memory = max(0, self._current_chunks_memory - freed_bytes)
-            streaming_file.chunk_data.clear()
-            # If a partial .tmp file was created by streaming, clean it up so traditional assembly gets clean slate
-            if streaming_file.temp_path and streaming_file.temp_path.exists():
-                try:
-                    streaming_file.temp_path.unlink()
-                except Exception as e:
-                    print(f"[WARN] Failed to remove partial streaming temp file: {e}")
+            if streaming_file.chunk_data:
+                chunk_prefix = file_id.replace("/", "__")
+                freed_bytes = 0
+                for buffered_part, buffered_bytes in list(streaming_file.chunk_data.items()):
+                    part_file = self.temp_folder / f"{chunk_prefix}.part{buffered_part}"
+                    with open(part_file, "wb") as pf:
+                        pf.write(buffered_bytes)
+                    freed_bytes += len(buffered_bytes)
+                self._current_chunks_memory = max(0, self._current_chunks_memory - freed_bytes)
+                streaming_file.chunk_data.clear()
             return {"status": "fallback_to_disk", "msg": "Server RAM limit reached — using disk chunk storage"}
         
-        # Periodic cleanup of stale sessions (check every 60 seconds, amortized)
         now = time.time()
         if now - self._last_cleanup_time > 60:
             self._cleanup_stale_sessions()
             self._last_cleanup_time = now
         
-        # Store chunk data for assembly & update memory counter
         streaming_file.chunk_data[chunk_number] = chunk_data
         streaming_file.received_parts.add(chunk_number)
         streaming_file.assembled_size += len(chunk_data)
         self._current_chunks_memory += len(chunk_data)
         
-        # Log progress at 10% increments to prevent log flooding
         expected = streaming_file.expected_parts
         if chunk_number == 1 or chunk_number == expected or (expected > 10 and chunk_number % max(1, expected // 10) == 0):
-            print(f"[CFG] Added chunk {chunk_number}/{expected} for {streaming_file.filename} ({len(chunk_data):,} bytes)")
+            logger.debug("UPLOAD", "Added chunk", details={"Chunk": chunk_number, "Total": expected, "Size": len(chunk_data)})
         
-        # Try real-time assembly if we have consecutive chunks
         self._try_real_time_assembly(file_id)
         
-        # Check if file is complete
         if len(streaming_file.received_parts) == streaming_file.expected_parts:
             return self._finalize_assembly(file_id)
         
@@ -133,15 +257,12 @@ class StreamingChunkAssembler:
         return {"status": "chunk_added", "progress": progress}
 
     def _try_real_time_assembly(self, file_id: str):
-        """Attempt real-time assembly of consecutive chunks to save memory"""
         streaming_file = self.streaming_files[file_id]
-        if _TERMUX_MODE:
-            self._assemble_available_chunks(file_id)
-        elif len(streaming_file.chunk_data) >= 5:
+        next_expected = streaming_file.last_assembled_chunk + 1
+        if next_expected in streaming_file.chunk_data:
             self._assemble_available_chunks(file_id)
 
     def _assemble_available_chunks(self, file_id: str):
-        """Assemble consecutive chunks and write to disk to free memory"""
         streaming_file = self.streaming_files[file_id]
         
         if not streaming_file.final_path:
@@ -157,7 +278,6 @@ class StreamingChunkAssembler:
             streaming_file.temp_path = final_path.with_suffix(final_path.suffix + '.tmp')
             streaming_file.temp_path.parent.mkdir(parents=True, exist_ok=True)
 
-        # Find consecutive chunks starting from last_assembled_chunk + 1
         consecutive_chunks = []
         next_expected = streaming_file.last_assembled_chunk + 1
         for chunk_num in sorted(streaming_file.chunk_data.keys()):
@@ -178,16 +298,16 @@ class StreamingChunkAssembler:
                         f.write(chunk_data)
                 
                 self._current_chunks_memory = max(0, self._current_chunks_memory - freed_bytes)
-                print(f"[STREAM] Real-time assembled chunks {consecutive_chunks[0]}-{consecutive_chunks[-1]} for {streaming_file.filename}")
+                logger.debug("UPLOAD", "Real-time assembled chunks", details={"FileID": file_id, "Start": consecutive_chunks[0], "End": consecutive_chunks[-1]})
                 streaming_file.last_assembled_chunk = consecutive_chunks[-1]
                 streaming_file.processing_started = True
+                self._save_manifest(file_id)
                 
             except Exception as e:
                 streaming_file.error = f"Assembly error: {str(e)}"
-                print(f"[ERR] Real-time assembly failed for {streaming_file.filename}: {e}")
+                logger.error("UPLOAD", "Real-time assembly failed", details={"FileID": file_id, "Reason": str(e)})
 
     def _finalize_assembly(self, file_id: str):
-        """Finalize the assembly of a complete file"""
         streaming_file = self.streaming_files[file_id]
         try:
             if not streaming_file.final_path:
@@ -203,7 +323,6 @@ class StreamingChunkAssembler:
                 streaming_file.temp_path = final_path.with_suffix(final_path.suffix + '.tmp')
                 streaming_file.temp_path.parent.mkdir(parents=True, exist_ok=True)
 
-            # Write any remaining chunks in order to temp file
             if streaming_file.chunk_data:
                 mode = 'ab' if streaming_file.temp_path.exists() else 'wb'
                 with open(streaming_file.temp_path, mode) as f:
@@ -211,12 +330,10 @@ class StreamingChunkAssembler:
                         chunk_data = streaming_file.chunk_data[chunk_num]
                         f.write(chunk_data)
 
-            # Clear chunk data to free memory
             freed_bytes = sum(len(d) for d in streaming_file.chunk_data.values())
             self._current_chunks_memory = max(0, self._current_chunks_memory - freed_bytes)
             streaming_file.chunk_data.clear()
             
-            # Atomic commit via VersionManager
             import shutil
             from pathlib import PurePosixPath
             from app.core.version_manager import VersionManager
@@ -259,12 +376,12 @@ class StreamingChunkAssembler:
                             raise rename_err
 
             streaming_file.completed = True
+            self._remove_manifest(file_id)
             
             actual_size = streaming_file.final_path.stat().st_size
             duration = time.time() - streaming_file.start_time
             
-            print(f"[OK] Streaming assembly completed: {streaming_file.filename}")
-            print(f"   [STATS] Size: {actual_size:,} bytes in {duration:.1f}s")
+            logger.info("UPLOAD", "Streaming assembly completed", details={"FileID": file_id, "Size": actual_size, "DurationSec": round(duration, 2), "Status": "SUCCESS"})
             
             return {
                 "status": "completed", 
@@ -276,11 +393,10 @@ class StreamingChunkAssembler:
         except Exception as e:
             streaming_file.error = f"Finalization error: {str(e)}"
             streaming_file.completed = False
-            print(f"[ERR] Assembly finalization failed for {streaming_file.filename}: {e}")
+            logger.error("UPLOAD", "Assembly finalization failed", details={"FileID": file_id, "Reason": str(e)})
             return {"status": "error", "msg": str(e)}
 
     def assemble_file(self, file_id: str):
-        """Force assembly of a file (for manual triggers)"""
         if file_id not in self.streaming_files:
             return {"status": "not_found"}
         
@@ -304,11 +420,9 @@ class StreamingChunkAssembler:
             }
 
     def cleanup_chunks(self, file_id: str):
-        """Clean up chunk files for a specific file"""
         if file_id in self.streaming_files:
             streaming_file = self.streaming_files[file_id]
             
-            # Clear in-memory chunk data & update memory counter
             freed_bytes = sum(len(d) for d in streaming_file.chunk_data.values())
             self._current_chunks_memory = max(0, self._current_chunks_memory - freed_bytes)
             streaming_file.chunk_data.clear()
@@ -317,12 +431,11 @@ class StreamingChunkAssembler:
                 pattern = f"{streaming_file.filename.replace('/', '__')}.part*"
                 for chunk_file in self.temp_folder.glob(pattern):
                     chunk_file.unlink()
-                    print(f"[CLEAN] Cleaned up chunk: {chunk_file.name}")
+                    logger.debug("STORAGE", "Cleaned up chunk file", details={"FileID": file_id})
             except Exception as e:
-                print(f"[WARN] Cleanup warning for {file_id}: {e}")
+                logger.warn("STORAGE", "Cleanup warning for chunk file", details={"FileID": file_id, "Reason": str(e)})
 
     def get_memory_usage(self):
-        """Get current memory usage of streaming assembly"""
         total_chunks = 0
         total_memory = 0
         
@@ -340,7 +453,6 @@ class StreamingChunkAssembler:
         }
 
     def check_status(self, file_id: str):
-        """Check the status of a streaming file"""
         if file_id not in self.streaming_files:
             return {"status": "not_found"}
         
@@ -352,7 +464,6 @@ class StreamingChunkAssembler:
         return {"status": "processing", "progress": progress}
 
     def get_file(self, file_id: str):
-        """Get file information if ready"""
         if file_id not in self.streaming_files:
             return {"status": "not_found"}
         
@@ -367,7 +478,6 @@ class StreamingChunkAssembler:
         return {"status": "not_ready"}
 
     def cleanup(self, file_id: str):
-        """Clean up a file's streaming data"""
         if file_id in self.streaming_files:
             streaming_file = self.streaming_files[file_id]
             self.cleanup_chunks(file_id)
@@ -375,11 +485,11 @@ class StreamingChunkAssembler:
                 try:
                     streaming_file.temp_path.unlink(missing_ok=True)
                 except Exception as e:
-                    print(f"[WARN] Failed to delete temp file {streaming_file.temp_path.name} in cleanup: {e}")
+                    logger.warn("STORAGE", "Failed to delete temp file in cleanup", details={"FileID": file_id, "Reason": str(e)})
+            self._remove_manifest(file_id)
             del self.streaming_files[file_id]
-            print(f"[CLEAN] Cleaned up streaming file: {file_id}")
+            logger.debug("STORAGE", "Cleaned up streaming session", details={"FileID": file_id})
 
-# Convenience functions for external use
 def register_streaming_file(file_id: str, expected_parts: int, filename: str, total_size: int):
     assembler = get_streaming_assembler()
     if assembler:
@@ -415,7 +525,7 @@ _global_assembler = None
 def initialize_streaming_assembly(temp_folder: Union[Path, str], upload_folder: Union[Path, str]):
     global _global_assembler
     _global_assembler = StreamingChunkAssembler(Path(temp_folder), Path(upload_folder))
-    print("[OK] Streaming assembly initialized")
+    logger.info("STORAGE", "Streaming assembly system initialized")
 
 def get_streaming_assembler(temp_folder: Optional[Union[Path, str]] = None, upload_folder: Optional[Union[Path, str]] = None):
     global _global_assembler
@@ -434,4 +544,4 @@ def shutdown_streaming_assembly():
         for file_id in list(_global_assembler.streaming_files.keys()):
             _global_assembler.cleanup(file_id)
         _global_assembler = None
-    print("[OK] Streaming assembly shutdown")
+    logger.info("STORAGE", "Streaming assembly system shutdown")

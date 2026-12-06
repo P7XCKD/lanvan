@@ -19,6 +19,7 @@ import platform
 import os
 from typing import Optional, Dict, Any
 from app.utils.termux_compat import is_android_environment
+from app.core.logger import logger
 
 try:
     from zeroconf import ServiceInfo, Zeroconf, ServiceBrowser
@@ -59,11 +60,8 @@ def check_mdns_dependencies() -> tuple[bool, str]:
             except Exception:
                 pass
             
-            # Additional warning for Android/Termux users
-            print("[MOBILE] Android/Termux mDNS Limitations:")
-            print("   • .local domains often don't work due to system restrictions")
-            print("   • Use direct IP access instead: [IP]:5000 or [IP]:5001")
-            print("   • QR codes will show IP-based URLs for better compatibility")
+            from app.core.logger import logger
+            logger.info("ANDROID", "mDNS system limitations active", details={"Recommendation": "DIRECT_IP"})
         
         return True, "[OK] mDNS dependencies available"
     
@@ -86,12 +84,12 @@ def force_cleanup_mdns_resources():
                          if t.daemon and 'zeroconf' in str(t).lower()]
         
         if daemon_threads:
-            print(f"[CLEAN] Found {len(daemon_threads)} zeroconf daemon threads (will be cleaned up on exit)")
+            logger.debug("MDNS", "Active daemon threads detected during cleanup", details={"Count": len(daemon_threads)})
         
-        print("[CLEAN] Forced cleanup of mDNS resources")
+        logger.debug("MDNS", "Cleanup of mDNS resources executed")
         return True
     except Exception as e:
-        print(f"[WARN] Cleanup warning: {e}")
+        logger.warn("MDNS", "Cleanup warning", details={"Reason": str(e)})
         return False
 
 class SimpleMDNSManager:
@@ -207,23 +205,51 @@ class SimpleMDNSManager:
         self._announcement_thread.start()
         
     def _announcement_worker(self):
-        """Background worker for periodic mDNS announcements - optimized for guest devices"""
+        """
+        Background worker for periodic mDNS announcements and IP change detection.
+        - Immediate initial announcement on startup
+        - Quick initial retries (5s interval for the first 30s to help newly connected guests)
+        - Drops to a low-frequency 60s steady-state heartbeat
+        - Detects LAN IP changes dynamically and updates service registration
+        """
         try:
             announcement_count = 0
             while not self._stop_announcements and self.is_running:
-                time.sleep(2)  # More frequent for guest device discovery
-                announcement_count += 1
+                # Dynamic sleep interval based on lifetime phase
+                if announcement_count < 6:
+                    sleep_interval = 5.0  # Quick initial phase (first 30s)
+                else:
+                    sleep_interval = 60.0  # Steady state: low-power maintenance
                 
-                # More frequent announcements for first 5 minutes (guest device discovery)
-                if announcement_count <= 150 and announcement_count % 3 == 0:
-                    try:
-                        if self.service_info and self.zeroconf:
+                # Check for stop signal during sleep interval with 0.1s granularity
+                slept = 0.0
+                while slept < sleep_interval and not self._stop_announcements and self.is_running:
+                    time.sleep(0.1)
+                    slept += 0.1
+
+                if self._stop_announcements or not self.is_running:
+                    break
+
+                announcement_count += 1
+
+                # Check if LAN IP changed (e.g. Wi-Fi reconnected, network handover)
+                try:
+                    current_ip = self.get_lan_ip()
+                    if current_ip and current_ip != "127.0.0.1" and current_ip != self.lan_ip and not self._is_docker_bridge_ip(current_ip):
+                        logger.info("MDNS", "Detected LAN IP change, updating mDNS service registration", details={"OldIP": self.lan_ip, "NewIP": current_ip})
+                        self.lan_ip = current_ip
+                        if self.zeroconf and self.service_info:
+                            try:
+                                self.zeroconf.unregister_service(self.service_info)
+                            except Exception:
+                                pass
+                            self.service_info.addresses = [socket.inet_aton(current_ip)]
                             self.zeroconf.register_service(self.service_info)
-                    except Exception:
-                        pass  # Ignore re-registration errors
-                        
-                # Then announce every 30 seconds (maintenance)
-                elif announcement_count > 150 and announcement_count % 15 == 0:
+                except Exception as ip_err:
+                    logger.debug("MDNS", "IP change check error", details={"Reason": str(ip_err)})
+
+                # Periodic announcement refresh (only when necessary)
+                if announcement_count <= 6:
                     try:
                         if self.service_info and self.zeroconf:
                             self.zeroconf.register_service(self.service_info)
@@ -234,10 +260,12 @@ class SimpleMDNSManager:
             print(f"[WARN] Announcement thread error (non-critical): {e}")
 
     def _stop_announcement_thread(self):
-        """Stop the announcement thread"""
+        """Stop the announcement thread quickly and safely"""
         self._stop_announcements = True
         if self._announcement_thread and self._announcement_thread.is_alive():
-            self._announcement_thread.join(timeout=1.0)
+            # The announcement worker polls _stop_announcements with 0.2s granularity,
+            # so a short 0.3s join is more than enough for clean termination.
+            self._announcement_thread.join(timeout=0.3)
 
     def _detect_collision(self, service_name: str) -> tuple[str, bool]:
         """Detect if service name is already in use and suggest alternative - works offline"""
@@ -250,79 +278,44 @@ class SimpleMDNSManager:
                 """Handle service discovery with compatibility for different zeroconf versions"""
                 services_found.append(name.lower())
             
+            browser = None
             try:
-                # Create zeroconf with local-only interfaces to work offline
                 zeroconf_browser = Zeroconf()
-                
                 try:
                     browser = ServiceBrowser(zeroconf_browser, self.service_type, handlers=[service_added])
-                    
-                    # Wait briefly for discovery (reduced time for offline scenarios)
-                    time.sleep(0.4)  # 400ms for stable packet capture
-                    
-                    try:
-                        browser.cancel()
-                    except Exception:
-                        pass  # Ignore cancel errors
-                        
+                    time.sleep(0.3)
                 except Exception as browser_error:
                     print(f"[WARN] Service browser error (non-critical): {browser_error}")
-                    # Continue without collision detection
                 
-                # Check if our desired name conflicts
                 normalized_services = [s.split('.')[0] for s in services_found]
                 base_lower = service_name.lower()
-                
-                # Check system DNS resolution for conflict fallback
-                try:
-                    resolved_ip = socket.gethostbyname(f"{service_name}.local")
-                    our_ip = self.get_lan_ip()
-                    if resolved_ip and resolved_ip != our_ip and resolved_ip != "127.0.0.1":
-                        print(f"[WARN] Host conflict detected via DNS lookup: {service_name}.local already points to {resolved_ip}")
-                        if base_lower not in normalized_services:
-                            normalized_services.append(base_lower)
-                except Exception:
-                    pass
                 
                 if base_lower not in normalized_services:
                     return service_name, False
                 
-                # Find the next free incremental name (e.g. Lanvan-2, Lanvan-3)
                 counter = 2
                 while True:
                     candidate = f"{service_name}-{counter}"
                     if candidate.lower() not in normalized_services:
-                        # Double-check via DNS resolution
-                        conflict_via_dns = False
-                        try:
-                            resolved_ip = socket.gethostbyname(f"{candidate}.local")
-                            our_ip = self.get_lan_ip()
-                            if resolved_ip and resolved_ip != our_ip and resolved_ip != "127.0.0.1":
-                                conflict_via_dns = True
-                        except Exception:
-                            pass
-                            
-                        if not conflict_via_dns:
-                            print(f"[WARN] Name collision detected! '{service_name}' is already in use")
-                            print(f"[RETRY] Using alternative name: '{candidate}'")
-                            return candidate, True
-                        else:
-                            normalized_services.append(candidate.lower())
+                        logger.warn("MDNS", "Name collision detected, using alternative", details={"BaseName": service_name, "Candidate": candidate})
+                        return candidate, True
                     counter += 1
-                    if counter > 100:  # Safety bound
+                    if counter > 100:
                         break
                 
-                # Fallback to device ID if counter is too large
                 alternative_name = f"{service_name}-{self.device_id}"
                 return alternative_name, True
                     
             except Exception as browse_error:
-                print(f"[WARN] Collision detection failed (possibly offline): {browse_error}")
-                # If collision detection fails, add device identifier as safety measure
                 safe_name = f"{service_name}-{self.device_id}"
-                print(f"[CFG] Using safe unique name for offline: '{safe_name}'")
+                logger.info("MDNS", "Using unique name fallback", details={"SafeName": safe_name, "Reason": str(browse_error)})
                 return safe_name, False
             finally:
+                if browser:
+                    try:
+                        browser.cancel()
+                    except Exception:
+                        pass
                 if zeroconf_browser:
                     try:
                         zeroconf_browser.close()
@@ -330,10 +323,8 @@ class SimpleMDNSManager:
                         pass
                 
         except Exception as e:
-            print(f"[WARN] Collision detection system failure: {e}")
-            # If collision detection completely fails, add device identifier as safety measure
             safe_name = f"{service_name}-{self.device_id}"
-            print(f"[CFG] Using safe unique name: '{safe_name}'")
+            logger.warn("MDNS", "Collision detection system warning", details={"SafeName": safe_name, "Reason": str(e)})
             return safe_name, False
         self._lock = threading.Lock()
         
@@ -361,7 +352,7 @@ class SimpleMDNSManager:
                                 if not ip.startswith('127.') and ip != '192.0.0.4':
                                     return ip
             except Exception as e:
-                print(f"[Android] IP route method failed: {e}")
+                logger.debug("ANDROID", "IP route method failed", details={"Reason": str(e)})
             
             # Method 2: Connect to external service to get our IP
             try:
@@ -372,7 +363,7 @@ class SimpleMDNSManager:
                     if not ip.startswith('127.') and ip != '192.0.0.4':
                         return ip
             except Exception as e:
-                print(f"[Android] Socket method failed: {e}")
+                logger.debug("ANDROID", "Socket method failed", details={"Reason": str(e)})
             
             # Method 3: Parse network interfaces directly
             try:
@@ -382,7 +373,6 @@ class SimpleMDNSManager:
                     lines = result.stdout.split('\n')
                     for line in lines:
                         if 'inet ' in line and 'wlan' in line:
-                            # Extract IP from line like "inet 192.168.1.100/24"
                             parts = line.strip().split()
                             for part in parts:
                                 if '/' in part and not part.startswith('127.') and '192.0.0.4' not in part:
@@ -390,11 +380,11 @@ class SimpleMDNSManager:
                                     if ip.startswith('192.168.') or ip.startswith('10.') or ip.startswith('172.'):
                                         return ip
             except Exception as e:
-                print(f"[Android] Interface parsing failed: {e}")
+                logger.debug("ANDROID", "Interface parsing failed", details={"Reason": str(e)})
             
             return None
         except Exception as e:
-            print(f"[Android] All network detection methods failed: {e}")
+            logger.debug("ANDROID", "All network detection methods failed", details={"Reason": str(e)})
             return None
         
     def _is_docker_bridge_ip(self, ip_str: str) -> bool:
@@ -415,110 +405,92 @@ class SimpleMDNSManager:
         return False
 
     def get_lan_ip(self) -> str:
-        """Get the LAN IP address - delegates to authoritative network_resolver"""
+        """Get the LAN IP address - delegates to authoritative ServerNetworkState"""
         try:
-            from app.utils.network_resolver import resolve_advertise_host
-            res = resolve_advertise_host()
-            self.lan_ip = res["lan_ip"] or "127.0.0.1"
+            from app.core.network_state import ServerNetworkState
+            self.lan_ip = ServerNetworkState.get_canonical_ip()
             return self.lan_ip
         except Exception as e:
-            print(f"[ERR] Failed to get LAN IP: {e}")
+            logger.warn("MDNS", "Failed to get LAN IP from ServerNetworkState", details={"Reason": str(e)})
             return "127.0.0.1"
     
     def generate_service_name(self) -> str:
         """Generate unique service name with collision resolution"""
-        base_name = self.base_service_name  # Use same base name for both HTTP and HTTPS
-        
-        # Use collision detection for the base name
+        base_name = self.base_service_name
         final_name, collision_resolved = self._detect_collision(base_name)
-        
         if collision_resolved:
             self.conflict_count += 1
-        
         return final_name
     
     def start_service(self) -> bool:
         """Start mDNS service with offline support, collision detection, and Termux compatibility"""
         try:
             with self._lock:
-                self.ref_count += 1
                 if self.is_running:
-                    print(f"[INFO] mDNS service already running (ref_count={self.ref_count})")
+                    logger.info("MDNS", "mDNS service already running")
                     return True
                 
-                # Check if running in Docker container environment (Docker bridge network isolates mDNS multicast)
+                self.ref_count = 1
                 from app.utils.network_resolver import is_docker_environment
                 if is_docker_environment():
-                    print("[NET] mDNS service disabled in Docker container mode (multicast isolated by Docker bridge network). Using direct LAN IP access.")
+                    logger.info("MDNS", "mDNS service disabled in Docker container mode")
                     return False
 
-                # Check if mDNS is available
                 if not self.mdns_available or not ZEROCONF_AVAILABLE:
-                    print("[ERR] mDNS/Zeroconf is unavailable (library not loaded or blocked)")
+                    logger.warn("MDNS", "mDNS/Zeroconf is unavailable")
                     return False
 
 
                 
-                print("[SEARCH] Starting mDNS service (offline-compatible, Termux-optimized)...")
-                print(f"   {self.mdns_status}")
+                logger.info("MDNS", "Starting service discovery", details={"Mode": self.protocol.upper()})
                 
-                # Check if we're on Android/Termux for special handling
                 is_android = is_android_environment()
-                
-                # Enhanced cleanup before start (important for Termux restarts)
                 force_cleanup_mdns_resources()
                 
                 if self.zeroconf:
                     try:
+                        self.zeroconf.unregister_all_services()
                         self.zeroconf.close()
                     except Exception:
                         pass
                     self.zeroconf = None
                 
-                # Create zeroconf instance with Android/Termux optimizations
-                try:
-                    if is_android:
-                        print("[MOBILE] Android/Termux detected - using optimized mDNS settings")
-                        # Use more conservative settings for Android
-                        time.sleep(0.5)  # Give time for network interfaces to stabilize
-                    
-                    # Initialize with local interfaces only for offline support
-                    self.zeroconf = Zeroconf()
-                    
-                except Exception as zc_error:
-                    print(f"[WARN] Zeroconf initialization warning: {zc_error}")
-                    print("[CFG] Attempting alternative zeroconf setup...")
-                    try:
-                        # Brief pause for Android/Termux network stability
-                        time.sleep(1.0)
-                        # Fallback zeroconf initialization
-                        self.zeroconf = Zeroconf()
-                    except Exception as zc_fallback_error:
-                        print(f"[ERR] mDNS service failed to initialize: {zc_fallback_error}")
-                        if is_android:
-                            print("[TIP] On Android/Termux, try: pkg install avahi")
-                            print("[TIP] Or restart Termux and try again")
-                        return False
-                
-                # Generate service details with collision detection
                 self.service_name = self.generate_service_name()
                 self.domain = f"{self.service_name}.local"
-                
-                # Get network info (offline-compatible)
-                hostname = socket.gethostname()
+
+                # Sync port and protocol from the authoritative network state so the
+                # advertised mDNS URL always matches the actual server endpoint.
+                # The constructor default of port=80 is a placeholder; the real port
+                # (e.g. 5000) is only known after the app starts and sets PORT env var.
+                try:
+                    from app.core.network_state import ServerNetworkState
+                    self.port = ServerNetworkState.get_canonical_port()
+                    self.actual_port = self.port
+                    self.protocol = ServerNetworkState.get_canonical_protocol()
+                    self.actual_protocol = self.protocol
+                except Exception as ns_err:
+                    logger.warn("MDNS", "Could not sync port from ServerNetworkState, using default",
+                                details={"Reason": str(ns_err), "Port": self.port})
+
                 lan_ip = self.get_lan_ip()
-                
                 if lan_ip == "127.0.0.1" or self._is_docker_bridge_ip(lan_ip):
-                    print("[NET] mDNS service disabled: No physical LAN IP available (e.g. Docker bridge or localhost loopback)")
+                    logger.warn("MDNS", "Service discovery disabled: No physical LAN IP available", details={"IP": lan_ip})
                     return False
 
-                print(f"[NET] Detected LAN IP: {lan_ip}")
-                print(f"[TAG] Service name: {self.service_name}")
-                
-                # Create service name
+                # Bind Zeroconf exclusively to the authoritative LAN IP interface (prevents 172.18.x.x bridge leakage)
+                try:
+                    if is_android:
+                        time.sleep(0.3)
+                    self.zeroconf = Zeroconf(interfaces=[lan_ip])
+                except Exception as zc_error:
+                    try:
+                        self.zeroconf = Zeroconf()
+                    except Exception as zc_fallback_error:
+                        logger.error("MDNS", "Service failed to initialize", details={"Reason": str(zc_fallback_error)})
+                        return False
+
                 service_name_full = f"{self.service_name}.{self.service_type}"
                 
-                # Enhanced properties for guest device compatibility
                 properties = {
                     b'version': b'1.0.0',
                     b'service': b'Lanvan-file-server',
@@ -531,16 +503,15 @@ class SimpleMDNSManager:
                     b'collision_resolved': b'true' if self.conflict_count > 0 else b'false',
                     b'offline_ready': b'true',
                     b'local_network': b'true',
-                    b'guest_access': b'enabled',  # Indicate guest device support
-                    b'cross_platform': b'true',   # Cross-platform compatibility
+                    b'guest_access': b'enabled',
+                    b'cross_platform': b'true',
                     b'actual_port': str(self.actual_port).encode('utf-8'),
                     b'actual_protocol': self.actual_protocol.encode('utf-8'),
                     b'single_protocol': b'true',
                     b'auto_redirect': b'false',
-                    b'firewall_friendly': b'true'  # Indicate firewall configuration
+                    b'firewall_friendly': b'true'
                 }
                 
-                # Create service info with offline optimization
                 try:
                     self.service_info = ServiceInfo(
                         self.service_type,
@@ -551,88 +522,31 @@ class SimpleMDNSManager:
                         server=f"{self.service_name}.local."
                     )
                 except Exception as si_error:
-                    print(f"[ERR] Service info creation failed: {si_error}")
+                    logger.error("MDNS", "Service info creation failed", details={"Reason": str(si_error)})
                     return False
                 
-                # Register the service
-                try:
-                    self.zeroconf.register_service(self.service_info)
-                    self.is_running = True
-                    print("[OK] mDNS service registered successfully")
-                except Exception as reg_error:
-                    print(f"[WARN] Service registration warning: {reg_error}")
-                    # Continue anyway - some systems have registration warnings but still work
-                    self.is_running = True
+                self.is_running = True
+                def _async_register():
+                    try:
+                        if self.zeroconf and self.service_info:
+                            self.zeroconf.register_service(self.service_info)
+                            logger.info("MDNS", "Service registered", details={"Host": self.domain, "IP": lan_ip})
+                    except Exception as reg_error:
+                        logger.warn("MDNS", "Service registration warning", details={"Reason": str(reg_error)})
+
+                threading.Thread(target=_async_register, daemon=True, name="mdns-register").start()
                 
-                # Brief pause for registration to take effect
-                time.sleep(0.1)
-                
-                # Offline-optimized announcements (reduce frequency to prevent HTTP conflicts)
-                try:
-                    # Single announcement to prevent HTTP request conflicts
-                    time.sleep(0.2)  # Longer delay for stability
-                    if self.zeroconf and self.service_info:
-                        self.zeroconf.register_service(self.service_info)
-                        print("[MDNS] mDNS service announcement sent")
-                except Exception as announce_error:
-                    print(f"[WARN] Announcement warning (non-critical): {announce_error}")
-                    # Non-critical - continue
-                
-                # [NET] Protocol-Specific Access Information
                 protocol_name = "HTTPS" if self.use_https else "HTTP"
-                print(f"[OK] mDNS service started: {self.domain}")
-                print(f"[NET] Guest devices can now discover this server!")
+                logger.info("MDNS", "Service started", details={"Host": self.domain, "Protocol": protocol_name, "IP": lan_ip})
                 
-                # Check if we're on Android/Termux for special messaging
-                is_android = is_android_environment()
-                
-                if is_android:
-                    print(f"[MOBILE] Android/Termux {protocol_name} Server:")
-                    print(f"[!] mDNS (.local) may not work on Android/Termux!")
-                    print(f"[OK] RECOMMENDED - Use Direct IP Access:")
-                    if self.use_https:
-                        https_ip_url = self._format_url(lan_ip)
-                        print(f"   [MOBILE] Mobile Access: {https_ip_url}")
-                        print(f"   [PC] Desktop Access: {https_ip_url}")
-                        print(f"[LOCK] HTTPS-only mode")
-                    else:
-                        http_ip_url = self._format_url(lan_ip)
-                        print(f"   [MOBILE] Mobile Access: {http_ip_url}")
-                        print(f"   [PC] Desktop Access: {http_ip_url}")
-                        print(f"[NET] HTTP-only mode")
-                    print(f"[WARN]  Avoid using {self.domain} - use IP instead")
-                else:
-                    print(f"[NET] {protocol_name} Server Access:")
-                    if self.use_https:
-                        # HTTPS-only mode
-                        https_url = self._format_url(self.domain)
-                        https_ip_url = self._format_url(lan_ip)
-                        print(f"   HTTPS access: {https_url}")
-                        print(f"   Direct IP (HTTPS): {https_ip_url}")
-                        print(f"[LOCK] HTTPS-only mode - HTTP requests will not work")
-                    else:
-                        # HTTP-only mode  
-                        http_url = self._format_url(self.domain)
-                        http_ip_url = self._format_url(lan_ip)
-                        print(f"   HTTP access:  {http_url}")
-                        print(f"   Direct IP (HTTP):  {http_ip_url}")
-                        print(f"[NET] HTTP-only mode - HTTPS requests will not work")
-                
-                print(f"[TARGET] Single protocol mode - no redirects needed")
-                
-                if self.conflict_count > 0:
-                    print(f"[INFO] Collision resolved - using unique name: {self.service_name}")
-                
-                # Start background thread for periodic announcements (offline-friendly)
                 self._start_announcement_thread()
-                
                 return True
                 
         except Exception as e:
-            print(f"[ERR] mDNS service failed: {e}")
-            print("[CFG] Service will continue with IP-only access")
+            logger.error("MDNS", "Service start failed", details={"Reason": str(e)})
             if self.zeroconf:
                 try:
+                    self.zeroconf.unregister_all_services()
                     self.zeroconf.close()
                 except Exception:
                     pass
@@ -643,54 +557,41 @@ class SimpleMDNSManager:
         """Stop the mDNS service with enhanced cleanup for Termux/Android"""
         try:
             with self._lock:
-                self.ref_count -= 1
-                if self.ref_count > 0:
-                    print(f"[INFO] mDNS service stop requested, but other instances are active (ref_count={self.ref_count})")
-                    return
+                self.ref_count = 0
                 if not self.is_running:
                     return
                 
-                print(" Stopping mDNS service...")
-                
-                # Stop announcement thread first
+                logger.info("MDNS", "Stopping service")
                 self._stop_announcement_thread()
                 
-                # Unregister service with retry for Termux compatibility
-                if self.service_info and self.zeroconf:
-                    try:
-                        self.zeroconf.unregister_service(self.service_info)
-                        print(f"[OK] mDNS service unregistered: {self.domain}")
-                    except Exception as unreg_error:
-                        print(f"[WARN] Unregister warning (non-critical): {unreg_error}")
-                
-                # Close zeroconf with enhanced cleanup for Android/Termux
-                if self.zeroconf:
-                    try:
-                        # Force close all sockets and cleanup
-                        self.zeroconf.close()
-                        print("[OK] Zeroconf resources cleaned up")
-                    except Exception as close_error:
-                        print(f"[WARN] Zeroconf close warning: {close_error}")
+                zc = self.zeroconf
+                s_info = self.service_info
+                if zc:
+                    def _async_close_zeroconf():
+                        try:
+                            if s_info:
+                                zc.unregister_service(s_info)
+                            zc.unregister_all_services()
+                        except Exception:
+                            pass
+                        try:
+                            zc.close()
+                        except Exception:
+                            pass
                     
-                    # Additional cleanup for Android/Termux
-                    try:
-                        # Force garbage collection to free network resources
-                        import gc
-                        gc.collect()
-                    except Exception:
-                        pass
+                    threading.Thread(target=_async_close_zeroconf, daemon=True, name="mdns-close").start()
+                    logger.info("MDNS", "Zeroconf teardown dispatched asynchronously")
                 
-                # Reset all state
                 self.is_running = False
                 self.service_info = None
                 self.zeroconf = None
-                self.lan_ip = None  # Reset IP cache for next run
+                self.lan_ip = None
                 
-                print(" mDNS service stopped and cleaned up")
+                logger.info("MDNS", "Service stopped", details={"Status": "INACTIVE"})
                 
         except Exception as e:
-            print(f"[ERR] Error stopping mDNS service: {e}")
-            # Force reset even if there were errors
+            logger.error("MDNS", "Error stopping mDNS service", details={"Reason": str(e)})
+            self.ref_count = 0
             self.is_running = False
             self.service_info = None
             self.zeroconf = None

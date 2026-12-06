@@ -283,16 +283,17 @@ class UnifiedResponsivenessManager:
                 try:
                     # Collect performance metrics
                     metrics = self.get_performance_metrics()
+                    active_ops = metrics['active_operations']
                     
                     # Log performance if needed
-                    if metrics['active_operations'] > 0:
-                        self.logger.debug(f"Active operations: {metrics['active_operations']}")
-                    
-                    # Adaptive optimization
-                    self._adaptive_optimization()
-                    
-                    # Sleep for monitoring interval
-                    time.sleep(self.config.monitoring_interval)
+                    if active_ops > 0:
+                        self.logger.debug(f"Active operations: {active_ops}")
+                        # Adaptive optimization during active operations
+                        self._adaptive_optimization()
+                        time.sleep(self.config.monitoring_interval)
+                    else:
+                        # Idle state: sleep longer to conserve CPU/battery when zero operations are active
+                        time.sleep(1.0)
                     
                 except Exception as e:
                     self.logger.error(f"Performance monitoring error: {e}")
@@ -305,13 +306,15 @@ class UnifiedResponsivenessManager:
             timeout=5.0
         )
         
-        print("[SEARCH] Unified responsiveness monitoring started")
+        from app.core.logger import logger
+        logger.info("SERVER", "Responsiveness monitoring started")
     
     def stop_monitoring(self):
         """Stop background monitoring"""
         self._monitoring_active = False
         thread_manager.stop_thread("unified_responsiveness_monitor", timeout=3.0)
-        print("[SEARCH] Unified responsiveness monitoring stopped")
+        from app.core.logger import logger
+        logger.info("SERVER", "Responsiveness monitoring stopped")
     
     def _adaptive_optimization(self):
         """Perform adaptive optimization based on metrics"""
@@ -386,7 +389,7 @@ class ResponsivenessMonitor:
     async def stop_monitoring(self):
         """Stop monitoring (compatibility wrapper)"""
         responsiveness_manager.stop_monitoring()
-        print("⏸ Responsiveness monitor stopped")
+        print("[STOP] Responsiveness monitor stopped")
     
     def get_recommended_settings(self) -> Dict[str, Any]:
         """Get recommended settings (compatibility wrapper)"""

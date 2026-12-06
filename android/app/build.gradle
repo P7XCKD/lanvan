@@ -5,22 +5,15 @@ plugins {
 }
 
 android {
-    namespace 'com.lanvan.app'
+    namespace 'com.probz.lanvan'
     compileSdk 35
 
     defaultConfig {
-        applicationId "com.lanvan.app"
+        applicationId "com.probz.lanvan"
         minSdk 29
         targetSdk 35
-        versionCode 3
-        versionName "1.1.1"
-    }
-
-    buildFeatures {
-        buildConfig true
-    }
-
-    defaultConfig {
+        versionCode 8
+        versionName "1.1.5"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
             useSupportLibrary true
@@ -51,6 +44,36 @@ android {
         }
     }
 
+    buildFeatures {
+        buildConfig true
+    }
+
+    def keystorePropertiesFile = rootProject.file("keystore.properties")
+    def keystoreProperties = new Properties()
+
+    signingConfigs {
+        release {
+            if (keystorePropertiesFile.exists()) {
+                keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
+                def storeFilePath = keystoreProperties['storeFile']
+                def resolvedStoreFile = storeFilePath ? rootProject.file(storeFilePath) : null
+                if (resolvedStoreFile == null || !resolvedStoreFile.exists()) {
+                    throw new GradleException("Release build failed: Keystore file '${storeFilePath}' not found.")
+                }
+                storeFile resolvedStoreFile
+                storePassword keystoreProperties['storePassword']
+                keyAlias keystoreProperties['keyAlias']
+                keyPassword keystoreProperties['keyPassword']
+            } else {
+                // If running a release task without keystore.properties, fail immediately
+                def isReleaseTaskRequested = gradle.startParameter.taskNames.any { it.toLowerCase().contains("release") }
+                if (isReleaseTaskRequested) {
+                    throw new GradleException("Release build failed: 'android/keystore.properties' is missing. Release builds must be signed.")
+                }
+            }
+        }
+    }
+
     buildTypes {
         debug {
             minifyEnabled false
@@ -60,6 +83,7 @@ android {
             minifyEnabled true
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            signingConfig signingConfigs.release
         }
     }
     compileOptions {
@@ -99,6 +123,7 @@ dependencies {
     implementation 'androidx.appcompat:appcompat:1.6.1'
     implementation 'com.google.android.material:material:1.11.0'
     implementation 'androidx.constraintlayout:constraintlayout:2.1.4'
+    implementation 'com.google.zxing:core:3.5.3'
     testImplementation 'junit:junit:4.13.2'
     androidTestImplementation 'androidx.test.ext:junit:1.1.5'
     androidTestImplementation 'androidx.test.espresso:espresso-core:3.5.1'

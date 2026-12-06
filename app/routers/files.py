@@ -24,6 +24,7 @@ import uuid
 from pathlib import Path
 from mimetypes import guess_type
 from typing import List, Optional, Dict, Any, Tuple, Set
+from app.core.logger import logger
 
 from pydantic import BaseModel
 
@@ -114,7 +115,7 @@ try:
         if orphan_tmp.is_file():
             try:
                 orphan_tmp.unlink()
-                print(f"[STARTUP CLEANUP] Removed orphan temporary file: {orphan_tmp}")
+                logger.info("STORAGE", "Removed orphan temporary file")
             except Exception:
                 pass
     # Also clean temp_chunks
@@ -151,47 +152,38 @@ def cleanup_temp_file_for_filename(filename: str, parent_path: Optional[str] = N
         resolved = UploadPathResolver.resolve(resolved_parent, safe_name, UPLOAD_FOLDER)
         target_dir = resolved.target_directory
         exact_target = resolved.full_path
-        # Derive the same chunk_prefix that upload_chunk used when writing the temp chunks.
-        # For ROOT/A: scoped_key="A", chunk_prefix="A"
-        # For Inside/A: scoped_key="Inside/A", chunk_prefix="Inside__A"
         chunk_prefix = resolved.relative_path.as_posix().replace("/", "__")
     except Exception:
         target_dir = _resolve_target_dir(resolved_parent)
         exact_target = target_dir / safe_name
-        # Fallback: basename-only prefix (safe, because UploadPathResolver failed)
         chunk_prefix = safe_name
 
-    print(
-        f"[CLEANUP] operation=cancelled_upload upload_id={upload_id or ''} "
-        f"parent_path={resolved_parent or ''} filename={safe_name} "
-        f"relative_path={relative_path or ''} resolved_path={exact_target} "
-        f"chunk_prefix={chunk_prefix}"
-    )
+    logger.log_upload("Cancelled file cleanup", op_id=upload_id, file_ext=logger.extract_safe_ext(filename))
 
     if exact_target.exists() and exact_target.is_file():
         try:
             exact_target.unlink()
             deleted_count += 1
-            print(f"[CLEANUP] Deleted cancelled target file: {exact_target}")
+            logger.info("STORAGE", "Deleted cancelled target file")
         except Exception as e:
-            print(f"[ERR] Failed to delete cancelled target file {exact_target}: {e}")
+            logger.warn("STORAGE", "Failed to delete cancelled target file", details={"Reason": str(e)})
 
     for p in target_dir.glob(f"{safe_name}.tmp"):
         if p.is_file():
             try:
                 p.unlink()
                 deleted_count += 1
-                print(f"[CLEANUP] Deleted temporary file: {p}")
+                logger.info("STORAGE", "Deleted temporary file")
             except Exception as e:
-                print(f"[ERR] Failed to delete temp file {p}: {e}")
+                logger.warn("STORAGE", "Failed to delete temp file", details={"Reason": str(e)})
     for p in target_dir.glob(f"{safe_name}.chunk.tmp"):
         if p.is_file():
             try:
                 p.unlink()
                 deleted_count += 1
-                print(f"[CLEANUP] Deleted chunk temp file: {p}")
+                logger.info("STORAGE", "Deleted chunk temp file")
             except Exception as e:
-                print(f"[ERR] Failed to delete chunk temp file {p}: {e}")
+                logger.warn("STORAGE", "Failed to delete chunk temp file", details={"Reason": str(e)})
 
     # Use the scoped chunk_prefix (e.g. "Inside__A") to match exactly the temp
     # chunk files created by upload_chunk, which names them as chunk_prefix.partN.
@@ -275,17 +267,16 @@ def cleanup_orphaned_temp_files():
     try:
         temp_files = list(UPLOAD_FOLDER.glob("*.tmp"))
         if temp_files:
-            print(f"[CLEAN] Cleaning up {len(temp_files)} orphaned .tmp files...")
+            logger.info("STORAGE", "Cleaning up orphaned .tmp files", details={"Count": len(temp_files)})
             for temp_file in temp_files:
                 try:
                     temp_file.unlink()
-                    print(f"[CLEANUP] Removed: {temp_file.name}")
                 except Exception as e:
-                    print(f"[WARNING] Failed to remove {temp_file.name}: {e}")
+                    logger.warn("STORAGE", "Failed to remove orphaned temp file", details={"Reason": str(e)})
         else:
-            print(f"[OK] No orphaned .tmp files found")
+            logger.debug("STORAGE", "No orphaned .tmp files found")
     except Exception as e:
-        print(f"[ERROR] Error during temp file cleanup: {e}")
+        logger.error("STORAGE", "Error during temp file cleanup", details={"Reason": str(e)})
 
 async def initialize_file_locking():
     """Initialize file locking system and clean up stale locks"""
@@ -293,11 +284,10 @@ async def initialize_file_locking():
         lock_manager = get_file_lock_manager(UPLOAD_FOLDER)
         locks_dir = lock_manager.locks_dir
         
-        # Clean up stale locks from previous sessions
-        await cleanup_stale_locks(locks_dir, max_age_seconds=300)  # 5 minutes
-        print("[LOCK] File locking system initialized")
+        await cleanup_stale_locks(locks_dir, max_age_seconds=300)
+        logger.info("STORAGE", "File locking system initialized")
     except Exception as e:
-        print(f"[WARN] File locking initialization error: {e}")
+        logger.warn("STORAGE", "File locking initialization error", details={"Reason": str(e)})
 
 def format_size(size_bytes):
     """Format bytes to human readable string"""
@@ -312,16 +302,10 @@ def format_size(size_bytes):
 LOCKED_DELETIONS_SET = set()
 
 def is_pending_deletion(filename_or_path: str) -> bool:
-    """Check if file is in pending locked deletion list.
-
-    The set stores absolute filesystem paths only. Comparison uses resolved
-    absolute paths on both sides so that 'A' and 'Inside/A' are always distinct.
-    """
     global LOCKED_DELETIONS_SET
     if not filename_or_path:
         return False
     p = Path(filename_or_path)
-    # Resolve to absolute path; relative inputs are anchored under UPLOAD_FOLDER.
     if not p.is_absolute():
         p = UPLOAD_FOLDER / filename_or_path
     try:
@@ -351,7 +335,7 @@ def retry_pending_deletions():
         try:
             p.unlink()
             to_remove.add(item)
-            print(f"[BACKGROUND CLEANUP] Unlinked locked file: {p.name}")
+            logger.debug("STORAGE", "Unlinked locked file during background cleanup")
         except Exception:
             pass
     LOCKED_DELETIONS_SET -= to_remove
@@ -481,210 +465,137 @@ async def save_upload_file_async(upload_file: UploadFile, destination: Path, enc
     
     # [START] TEMPORARY FILE STRATEGY: Upload to .tmp extension first
     temp_destination = destination.with_suffix(destination.suffix + '.tmp')
-    print(f"[RETRY] Uploading to temporary file: {temp_destination.name}")
+    safe_ext = logger.extract_safe_ext(upload_file.filename or destination.name)
+    start_time = time.time()
     
-    # [MOBILE] Platform Detection (but optimizations apply to ALL)
+    # Platform Detection
     is_android = is_android_environment()
-    
     is_windows = os.name == 'nt'
     is_linux = os.name == 'posix' and not is_android
-    
     platform_name = "Android/Termux" if is_android else "Windows" if is_windows else "Linux/Unix"
     
-    # [STATS] ASYNC File size estimation for progress tracking (NON-BLOCKING)
-    await asyncio.to_thread(upload_file.file.seek, 0, 2)  # Seek to end - ASYNC
-    file_size = await asyncio.to_thread(upload_file.file.tell)  # Tell position - ASYNC  
-    await asyncio.to_thread(upload_file.file.seek, 0)  # Reset to beginning - ASYNC
+    # ASYNC File size estimation for progress tracking
+    await asyncio.to_thread(upload_file.file.seek, 0, 2)
+    file_size = await asyncio.to_thread(upload_file.file.tell)
+    await asyncio.to_thread(upload_file.file.seek, 0)
     
-    #  Apply optimizations for large files on ALL platforms
-    if file_size > 50 * 1024 * 1024:  # Files > 50MB
-        print(f"[RETRY] Large file detected ({file_size//1024//1024}MB) - enabling streaming optimizations")
-        
-        # Android-specific feasibility check (but streaming works everywhere)
-        if is_android:
-            feasibility = optimize_for_upload(file_size)
-            if feasibility['warnings']:
-                for warning in feasibility['warnings']:
-                    print(f"[WARN] {warning}")
-            if feasibility['recommendations']:
-                print(f"[TIP] Android recommendations:")
-                for rec in feasibility['recommendations']:
-                    print(f"   • {rec}")
-        else:
-            # General recommendations for PC/Linux/Mac
-            feasibility = optimize_for_upload(file_size)
-            if feasibility['warnings']:
-                for warning in feasibility['warnings']:
-                    print(f"[WARN] {warning}")
-            if feasibility['recommendations']:
-                print(f"[TIP] {platform_name} recommendations:")
-                for rec in feasibility['recommendations']:
-                    print(f"   • {rec}")
+    logger.log_upload("Async Upload Started", file_ext=safe_ext, size_bytes=file_size, status="STARTED")
     
-    # [TARGET] Universal adaptive chunk sizing optimized for each platform
+    # Universal adaptive chunk sizing
     CHUNK_SIZE = universal_optimizer.get_adaptive_chunk_size(file_size)
-    print(f"[TARGET] {platform_name} - chunk size: {CHUNK_SIZE//1024}KB")
     
-    print(f"[RETRY] ASYNC Upload: {destination.name} ({file_size:,} bytes)")
-    
-    # [LOCK] ACQUIRE FILE LOCK: Prevent race conditions during upload
+    # ACQUIRE FILE LOCK: Prevent race conditions during upload
     async with lock_manager.upload_lock(destination.name, timeout=60.0):
-        print(f"[LOCK] File lock acquired for: {destination.name}")
-        
         if encrypt:
-            # [LOCK] For now, fall back to original method for encrypted files
-            # TODO: Implement true streaming encryption in future update
-            print(f"[LOCK] Using existing encryption method (will be optimized in future)")
             try:
                 data = await asyncio.to_thread(upload_file.file.read)
-                
-                # Import streaming encryption functions
                 from app.core.aes_utils import encrypt_file_stream
-                
-                # Add file integrity validation for encrypted files
                 original_hash = hashlib.sha256(data).hexdigest()
-                print(f"[LOCK] Original file hash: {original_hash}")
                 
-                # Use memory-efficient streaming encryption
                 encrypted_data, metadata = encrypt_file_stream(data, chunk_size=CHUNK_SIZE)
-                
-                # Enhanced metadata with integrity information
                 metadata['original_hash'] = original_hash
                 metadata['original_size'] = str(len(data))
                 metadata['encrypted_size'] = str(len(encrypted_data))
                 
-                # Write encrypted data to file using async I/O
                 import aiofiles
                 async with aiofiles.open(temp_destination, 'wb') as f:
                     await f.write(encrypted_data)
                 
-                # [TARGET] ATOMIC MOVE: Move encrypted file from .tmp to final destination
                 import shutil
                 max_retries = 3 if is_windows else 1
                 retry_delay = 0.3 if is_windows else 0.1
                 
                 for attempt in range(max_retries):
                     try:
-                        print(f"[RETRY] Moving encrypted {temp_destination.name} -> {destination.name} (attempt {attempt + 1})")
-                        
                         if is_windows:
-                            # Use shutil.move for better Windows compatibility
                             await asyncio.to_thread(shutil.move, str(temp_destination), str(destination))
                         else:
                             temp_destination.rename(destination)
                         
-                        print(f"[OK] Encrypted file atomically moved to final destination: {destination.name}")
+                        duration = time.time() - start_time
+                        logger.log_upload("Encrypted Upload Completed", file_ext=safe_ext, size_bytes=file_size, duration=duration, status="SUCCESS")
                         break
-                        
                     except Exception as e:
                         if attempt < max_retries - 1:
-                            print(f"[WARN] Encrypted move attempt {attempt + 1} failed, retrying in {retry_delay}s: {e}")
                             await asyncio.sleep(retry_delay)
-                            retry_delay *= 1.5  # Exponential backoff
+                            retry_delay *= 1.5
                         else:
-                            # Final attempt failed, clean up and raise
                             if temp_destination.exists():
                                 try:
                                     temp_destination.unlink()
                                 except:
                                     pass
-                            print(f"[ERR] Failed to move encrypted temp file after {max_retries} attempts: {e}")
-                            raise Exception(f"Failed to finalize encrypted upload after {max_retries} attempts: {e}")
+                            logger.log_upload("Encrypted Finalization Failed", file_ext=safe_ext, size_bytes=file_size, status="FAILED", reason="STORAGE_WRITE_FAILED")
+                            raise Exception(f"Failed to finalize encrypted upload: {e}")
                 
-                # Yield control periodically - OPTIMIZED: 10ms instead of 1ms for better performance
                 await asyncio.sleep(0.01)
-                
             except Exception as e:
-                # Clean up encrypted temp file
                 if temp_destination.exists():
                     temp_destination.unlink()
-                print(f"[ERR] Encryption error: {e}")
+                logger.log_upload("Encryption Upload Failed", file_ext=safe_ext, size_bytes=file_size, status="FAILED", reason="ENCRYPTION_ERROR")
                 raise
         else:
-            # [PKG] Async Streaming upload without encryption
             try:
                 import aiofiles
                 bytes_written = 0
                 hash_calculator = hashlib.sha256()
-                processed_chunks = 0  # Initialize chunk counter
+                processed_chunks = 0
                 
-                # Open file, write data, and explicitly close before moving
                 async with aiofiles.open(temp_destination, 'wb') as f:
                     while True:
-                        # Read chunk asynchronously
                         chunk = await asyncio.to_thread(upload_file.file.read, CHUNK_SIZE)
                         if not chunk:
                             break
                         
-                        # Write chunk asynchronously
                         await f.write(chunk)
-                        await f.flush()  # Ensure data is written
+                        await f.flush()
                         
                         bytes_written += len(chunk)
                         hash_calculator.update(chunk)
                         processed_chunks += 1
                         
-                        # Yield control every 5 chunks to prevent blocking - OPTIMIZED: Less frequent yielding
                         if processed_chunks % 5 == 0:
-                            await asyncio.sleep(0.01)  # OPTIMIZED: 10ms instead of 1ms
-                        
-                        # Progress for large files (reduce spam)
-                        if bytes_written > 10 * 1024 * 1024 and bytes_written % (20 * 1024 * 1024) == 0:
-                            print(f"[PKG] Progress: {bytes_written // 1024 // 1024}MB")
+                            await asyncio.sleep(0.01)
                 
-                # File handle is now closed, add extra delay for Windows
-                print(f"[OK] Upload to temp file completed: {temp_destination.name} ({bytes_written:,} bytes)")
                 if is_windows:
-                    await asyncio.sleep(0.2)  # Extra delay for Windows to release file handle
+                    await asyncio.sleep(0.2)
                     
-                # [TARGET] ATOMIC MOVE: Move from .tmp to final destination to prevent race conditions
                 import shutil
-                import time
                 max_retries = 3 if is_windows else 1
                 retry_delay = 0.3 if is_windows else 0.1
                 
                 for attempt in range(max_retries):
                     try:
-                        print(f"[RETRY] Moving {temp_destination.name} -> {destination.name} (attempt {attempt + 1})")
-                        
                         if is_windows:
-                            # Use shutil.move for better Windows compatibility
                             await asyncio.to_thread(shutil.move, str(temp_destination), str(destination))
                         else:
                             temp_destination.rename(destination)
                         
-                        print(f"[OK] File atomically moved to final destination: {destination.name}")
+                        duration = time.time() - start_time
+                        logger.log_upload("Upload Completed", file_ext=safe_ext, size_bytes=bytes_written, duration=duration, status="SUCCESS")
                         break
-                        
                     except Exception as e:
                         if attempt < max_retries - 1:
-                            print(f"[WARN] Move attempt {attempt + 1} failed, retrying in {retry_delay}s: {e}")
                             await asyncio.sleep(retry_delay)
-                            retry_delay *= 1.5  # Exponential backoff
+                            retry_delay *= 1.5
                         else:
-                            # Final attempt failed, clean up and raise
                             if temp_destination.exists():
                                 try:
                                     temp_destination.unlink()
                                 except:
                                     pass
-                            print(f"[ERR] Failed to move temp file after {max_retries} attempts: {e}")
-                            raise Exception(f"Failed to finalize upload after {max_retries} attempts: {e}")
+                            logger.log_upload("Finalization Failed", file_ext=safe_ext, size_bytes=bytes_written, status="FAILED", reason="STORAGE_WRITE_FAILED")
+                            raise Exception(f"Failed to finalize upload: {e}")
                 
             except Exception as e:
-                # Clean up partial temp file
                 if temp_destination.exists():
                     temp_destination.unlink()
-                print(f"[ERR] ASYNC Upload error: {e}")
+                logger.log_upload("Upload Transfer Failed", file_ext=safe_ext, size_bytes=file_size, status="FAILED", reason="UPLOAD_TRANSFER_FAILED")
                 raise
             finally:
-                # [CLEAN] Universal cleanup (applies to ALL platforms)
                 if hasattr(universal_optimizer, 'upload_active'):
                     universal_optimizer.upload_active = False
                 universal_optimizer.memory_cleanup(force=True)
-                print(f"[RETRY] Universal async cleanup completed")
-        
-        print(f"[UNLOCK] File lock released for: {destination.name}")
 
 async def scan_file_async(path: Path):
     """
@@ -702,30 +613,23 @@ async def scan_file_async(path: Path):
         # In real implementation, this would do virus scanning, checksums, etc.
         file_size = path.stat().st_size
         
-        # For large files, break processing into smaller chunks with yielding
-        if file_size > 100 * 1024 * 1024:  # >100MB
-            print(f"[SEARCH] Large file processing with yielding: {path.name} ({file_size // 1024 // 1024}MB)")
+        if file_size > 100 * 1024 * 1024:
+            logger.info("UPLOAD", "Processing large file", details={"Size": file_size})
             
-            # Simulate chunked processing with frequent yielding
-            chunk_count = max(1, file_size // (50 * 1024 * 1024))  # 50MB chunks
+            chunk_count = max(1, file_size // (50 * 1024 * 1024))
             for i in range(chunk_count):
-                # Yield every processing chunk to keep server responsive
-                await asyncio.sleep(0.01)  # 10ms yield per chunk
+                await asyncio.sleep(0.01)
                 
-                # Simulate some processing work
-                if i % 10 == 0:  # Progress every 10 chunks
+                if i % 10 == 0:
                     progress = (i + 1) / chunk_count * 100
-                    print(f"[RETRY] Processing {path.name}: {progress:.1f}% complete")
+                    logger.debug("UPLOAD", "Processing progress", details={"Progress": round(progress, 1)})
         else:
-            # Small files process quickly with minimal yielding - OPTIMIZED
-            await asyncio.sleep(0.01)  # 10ms instead of 1ms
+            await asyncio.sleep(0.01)
             
-        print(f"[OK] File scan completed: {path.name}")
+        logger.debug("UPLOAD", "File scan completed")
         
     except Exception as e:
-        # Silently handle scan errors during testing/normal operation
-        # This is expected when testing with dummy files or during file cleanup
-        pass  # No output to avoid alarming users with test artifacts
+        pass
         # Don't let scanning errors affect the main upload flow
     
     # Final yield to ensure responsiveness
@@ -744,7 +648,7 @@ def scan_file(path: Path):
             task = submit_background_task(scan_file_async(path), f"scan_file:{path.name}")
             if task is None:
                 # Task manager rejected task (likely due to limits) - graceful degradation
-                print(f"[WARN] Background file scan skipped (task limit): {path.name}")
+                logger.warn("STORAGE", "Background file scan skipped (task limit)")
         except RuntimeError:
             # No event loop running - skip background scan
             pass
@@ -842,9 +746,13 @@ async def download_temp_file(filename: str):
                 content={"status": "error", "message": "File not found"}
             )
         
-        def iter_file():
+        async def iter_file():
             with open(file_path, 'rb') as f:
-                yield from f
+                while True:
+                    chunk = await asyncio.to_thread(f.read, 512 * 1024)
+                    if not chunk:
+                        break
+                    yield chunk
         
         # Delete temp file after download
         background_tasks = BackgroundTasks()
@@ -1037,7 +945,7 @@ async def upload_files(
                         f.write(chunk)
                 uploaded_files.append(file_path.name)
             except Exception as fb_err:
-                print(f"[ERR] ImportError fallback upload failed for '{file.filename}': {fb_err}")
+                logger.warn("UPLOAD", "Fallback upload failed", details={"Reason": str(fb_err)})
 
         return JSONResponse(content={
             "status": "success",
@@ -1076,38 +984,19 @@ async def upload_auto_file(
     #  ULRA-FAST VALIDATION: Start uploads immediately with lightweight validation
     is_valid, error_messages, validated_files, security_warnings = await validate_upload_files_enhanced_fast(files, encrypt, is_https)
     if not is_valid:
-        # [!] LOG VALIDATION FAILURES for debugging
-        print(f" File validation failed:")
-        for i, file in enumerate(files):
-            file_ext = Path(file.filename or "unknown").suffix.lower()
-            print(f"   File {i+1}: {file.filename} ({file_ext}) - Size: {getattr(file, 'size', 'unknown')}")
-        for error in error_messages:
-            print(f"   [ERR] {error}")
-        
+        logger.warn("UPLOAD", "File validation failed", details={"Errors": len(error_messages)})
         return JSONResponse(status_code=HTTP_400_BAD_REQUEST, content={
             "status": "error", 
             "msg": "; ".join(error_messages),
             "security_blocked": True
         })
     
-    # [OK] LOG SUCCESSFUL VALIDATION with file details
-    print(f"[OK] File validation passed for {len(files)} files:")
-    for i, file in enumerate(files):
-        file_ext = Path(file.filename or "unknown").suffix.lower()
-        validated_file = validated_files[i] if i < len(validated_files) else {}
-        print(f"   File {i+1}: {file.filename} ({file_ext}) -> {validated_file.get('sanitized_name', 'unknown')}")
-        if file_ext in ['.mp4', '.avi', '.mkv', '.mov', '.wmv', '.flv', '.webm']:
-            print(f"    Video file detected and approved!")
-    
-    # [!] Log security warnings if any
+    # Log validation outcome safely
+    logger.info("UPLOAD", "File validation passed", details={"Count": len(files)})
     if security_warnings:
-        print(f"[WARN] Security warnings for upload: {'; '.join(security_warnings)}")
+        logger.warn("SECURITY", "Security warnings for upload", details={"Count": len(security_warnings)})
 
-    # [TRACE VERIFY] Log raw UploadFile.filename BEFORE any processing
-    for i, file in enumerate(files):
-        print(f"[TRACE VERIFY] Raw UploadFile.filename: file[{i}].filename='{file.filename}' | parent_path='{parent_path}'")
-
-    #  Enforce encryption restrictions using centralized config
+    # Enforce encryption restrictions using centralized config
     if encrypt:
         validation = AESConfig.validate_file_for_aes(0, is_https)  # Size will be checked per file
         if not validation['valid'] and 'HTTPS' in validation['error']:
@@ -1120,15 +1009,12 @@ async def upload_auto_file(
     from app.core.concurrent_upload_manager import upload_multiple_files_concurrent
     
     uploaded = []
-    
-    print(f"[SEARCH] Processing {len(files)} files for concurrent upload...")
+    logger.info("UPLOAD", "Processing files for upload", details={"Count": len(files)})
 
     # [START] CONCURRENT PREPARATION: Prepare all file destinations simultaneously
     async def prepare_file_for_upload(i: int, file: UploadFile) -> Dict[str, Any]:
         """Prepare a single file for upload concurrently"""
         try:
-            print(f"[DIR] Preparing file {i+1}/{len(files)}: {file.filename}")
-            
             if not file.filename:
                 return {"error": f"File {i+1}: No filename"}
 
@@ -1139,7 +1025,6 @@ async def upload_auto_file(
                 
             filename = validated_file['sanitized_name']
             file_size = validated_file['size']
-            print(f"[INFO] File {i+1} details: {filename} ({file_size} bytes)")
 
             # Double-check with existing validation (defense in depth)
             if not is_allowed_file(filename):
@@ -1156,15 +1041,8 @@ async def upload_auto_file(
             target_dir = resolved.target_directory
             target_dir.mkdir(parents=True, exist_ok=True)
 
-            # [TRACE STEP 1] Log destination before saving
-            print(f"[TRACE STEP 1] resolve: parent_path='{parent_path}' | file.filename='{file.filename}' | target_dir='{target_dir}' | full_path='{resolved.full_path}'")
-            print(f"[TRACE STEP 1] Destination: {resolved.relative_path}")
-            print(f"[TRACE STEP 1] Absolute: {resolved.full_path.resolve()}")
-
             save_name = resolved.filename + ".enc" if encrypt else resolved.filename
             filepath = target_dir / save_name
-
-            print(f"[SAVE] Will save file {i+1} as: {filepath.name}")
             
             return {
                 "success": True,
@@ -1181,8 +1059,7 @@ async def upload_auto_file(
         except Exception as e:
             return {"error": f"File {i+1}: Preparation failed - {str(e)}"}
     
-    # [START] PREPARE ALL FILES CONCURRENTLY
-    print(f" Starting concurrent preparation of {len(files)} files...")
+    # Prepare all files concurrently
     preparation_tasks = [prepare_file_for_upload(i, file) for i, file in enumerate(files)]
     preparation_results = await asyncio.gather(*preparation_tasks, return_exceptions=True)
     
@@ -1193,14 +1070,13 @@ async def upload_auto_file(
     
     for i, result in enumerate(preparation_results):
         if isinstance(result, Exception):
-            print(f"[ERR] File {i+1} preparation exception: {str(result)}")
+            logger.warn("UPLOAD", "File preparation exception", details={"Index": i+1, "Reason": str(result)})
         elif isinstance(result, dict) and "error" in result:
-            print(f"[ERR] {result['error']}")
+            logger.warn("UPLOAD", "File preparation error", details={"Index": i+1, "Reason": result['error']})
         elif isinstance(result, dict) and "success" in result:
             destinations.append(result["destination"])
             valid_files.append(result["file"])
             file_info.append(result["file_info"])
-            print(f"[OK] File {i+1} prepared successfully")
     
     if not valid_files:
         return JSONResponse(status_code=HTTP_400_BAD_REQUEST, content={
@@ -1208,9 +1084,7 @@ async def upload_auto_file(
             "msg": "No valid files to process"
         })
     
-    # [START] Execute uploads with bounded concurrency
-    print(f"[START] Starting concurrent direct upload of {len(valid_files)} files...")
-
+    # Execute uploads with bounded concurrency
     max_parallel_uploads = max(1, min(MAX_CONCURRENT_UPLOADS, len(valid_files)))
     upload_manager = ConcurrentUploadManager(max_concurrent_uploads=max_parallel_uploads)
 
@@ -1220,12 +1094,6 @@ async def upload_auto_file(
         encrypt=encrypt
     )
 
-    for i, result in enumerate(upload_results):
-        if result.get('success'):
-            print(f"[OK] File {i+1} uploaded successfully: {result.get('destination', 'unknown')}")
-        else:
-            print(f"[ERR] File {i+1} upload failed: {result.get('error', 'Unknown error')}")
-    
     uploaded = []
     from app.core.version_manager import VersionManager
     
@@ -1237,19 +1105,11 @@ async def upload_auto_file(
             VersionManager.create_version_transaction(rel_dir, filepath.name, filepath)
             background_tasks.add_task(scan_file, filepath)
             uploaded.append(filepath.name)
-            print(f"[OK] File {i+1} uploaded successfully via VersionManager: {filepath.name}")
+            logger.log_upload("File saved via VersionManager", file_ext=logger.extract_safe_ext(filepath.name), status="SUCCESS")
         else:
-            print(f"[ERR] File {i+1} failed: {result.get('error', 'Unknown error')}")
+            logger.log_upload("File upload failed", status="FAILED", reason=result.get('error', 'Unknown error'))
 
-    print(f"[DONE] Concurrent upload complete! {len(uploaded)} files uploaded: {uploaded}")
-
-    # [TRACE STEP 2] Verify filesystem after upload
-    for i, result in enumerate(upload_results):
-        if result.get('success'):
-            filepath = Path(result['destination'])
-            parent_dir = filepath.parent
-            print(f"[TRACE STEP 2] Verify filesystem | File saved at: '{filepath}' | os.path.exists={filepath.exists()}")
-            print(f"[TRACE STEP 2] Verify filesystem | Parent dir: '{parent_dir}' | os.path.exists={parent_dir.exists()} | os.listdir={sorted([p.name for p in parent_dir.iterdir()]) if parent_dir.exists() else 'N/A'}")
+    logger.log_upload("Concurrent upload batch completed", batch_info={"succeeded": len(uploaded), "failed": len(files) - len(uploaded)})
 
     if not uploaded:
         return JSONResponse(status_code=HTTP_400_BAD_REQUEST, content={
@@ -1274,29 +1134,24 @@ async def upload_auto_file(
         "files_skipped": len(files) - len(uploaded)
     }
     
-    print(f"[TARGET] Upload response: {response_data}")
     return JSONResponse(content=response_data)
 
 @router.get("/download/{filename:path}", name="download_file")
 @router.head("/download/{filename:path}")
 async def download_file(filename: str, request: Request):
-    print(f"[IN] Download request for: {filename}")
-    
     clean_filename = urllib.parse.unquote(filename).strip("/\\")
     safe_name = secure_filename(clean_filename)
     file_path = _resolve_target_dir(None) / clean_filename
 
     if file_path.exists() and file_path.is_dir():
-        print(f"[DIR] Directory requested via /download/{clean_filename}. Redirecting to /download-folder/{clean_filename}...")
+        logger.info("DOWNLOAD", "Directory requested via /download/ redirecting to folder ZIP")
         return RedirectResponse(url=f"/download-folder/{urllib.parse.quote(clean_filename)}", status_code=307)
 
     if not file_path.is_file():
         file_path = _resolve_target_dir(None) / safe_name
         if not file_path.is_file():
-            print(f"[ERR] File not found: {clean_filename}")
+            logger.warn("DOWNLOAD", "Download requested file not found")
             return Response("File not found", status_code=404)
-            
-    print(f"[DIR] Looking for file at: {file_path}")
 
     mime_type, _ = guess_type(str(file_path))
     if not mime_type or mime_type == "application/octet-stream":
@@ -1334,29 +1189,26 @@ async def download_file(filename: str, request: Request):
     file_size = stat_info["file_size"]
     etag = stat_info["etag"]
     
-    print(f"[STATS] File info (cached) - Size: {file_size} bytes, MIME: {mime_type}, ETag: {etag}")
+    session_id = uuid.uuid4().hex[:12]
+    logger.info("DOWNLOAD", "Download started", details={"OpID": session_id, "Type": mime_type or "unknown", "Size": file_size})
     
     is_download_requested = request.query_params.get("download") == "1"
     disposition_type = "attachment" if is_download_requested else "inline"
 
-    # OK: Handle HEAD requests - return headers only for file info
     if request.method == "HEAD":
         headers = {
             "Content-Length": str(file_size),
             "Content-Type": mime_type or "application/octet-stream",
             "Content-Disposition": f'{disposition_type}; filename="{safe_name}"',
-            "Accept-Ranges": "bytes",  # Indicate support for range requests
+            "Accept-Ranges": "bytes",
             "ETag": etag,
             "Cache-Control": "public, max-age=86400"
         }
         return Response(content="", headers=headers, status_code=200)
     
-    # Classify client capabilities and transfer strategy via DownloadEngine
     plan = download_engine_v2.classify_request(request, safe_name, file_size)
 
-    # Deficit Round Robin (DRR) Fair-Share Concurrency Scheduler
     wait_time = await download_engine_v2.scheduler.acquire_slot(plan["client_ip"])
-    session_id = uuid.uuid4().hex[:12]
     download_engine_v2.analytics.record_start(session_id, wait_time_sec=wait_time)
 
     client_ip = plan["client_ip"]
@@ -1372,16 +1224,18 @@ async def download_file(filename: str, request: Request):
             except RuntimeError:
                 pass
             download_engine_v2.analytics.record_completion(session_id, bytes_sent=bytes_transferred, interrupted=interrupted)
+            status_str = "INTERRUPTED" if interrupted else "SUCCESS"
+            logger.info("DOWNLOAD", "Download completed", details={"OpID": session_id, "Size": bytes_transferred, "Status": status_str})
 
     try:
         if plan["strategy"] == "range":
             return await range_download_file(file_path, safe_name, mime_type, file_size, plan["range_header"], disposition_type=disposition_type, request=request, release_slot_cb=_release_scheduler_slot)
         elif plan["strategy"] == "chunked":
-            print("[PKG] Using chunked download strategy via DownloadEngine")
+            logger.debug("DOWNLOAD", "Using chunked download strategy", details={"OpID": session_id})
             return await chunked_download_file(file_path, safe_name, mime_type, file_size, request, disposition_type=disposition_type, release_slot_cb=_release_scheduler_slot)
         else:
-            print("[FILE] Using full download strategy via DownloadEngine")
-            return await full_download_file(file_path, safe_name, mime_type, file_size, disposition_type=disposition_type, etag=etag, release_slot_cb=_release_scheduler_slot)
+            logger.debug("DOWNLOAD", "Using full download strategy", details={"OpID": session_id})
+            return await full_download_file(file_path, safe_name, mime_type, file_size, disposition_type=disposition_type, etag=etag, request=request, release_slot_cb=_release_scheduler_slot)
     except Exception:
         _release_scheduler_slot(bytes_transferred=0, interrupted=True)
         raise
@@ -1411,10 +1265,10 @@ async def range_download_file(file_path: Path, safe_name: str, mime_type: str | 
                 if_range_clean = if_range.strip()
                 # If ETag doesn't match, serve full file (200 OK) instead of 206 Range
                 if if_range_clean.startswith('"') and if_range_clean != etag:
-                    return await full_download_file(file_path, safe_name, mime_type, file_size, disposition_type=disposition_type, etag=etag, release_slot_cb=release_slot_cb)
+                    return await full_download_file(file_path, safe_name, mime_type, file_size, disposition_type=disposition_type, etag=etag, request=request, release_slot_cb=release_slot_cb)
 
         if "=" not in range_header:
-            return await full_download_file(file_path, safe_name, mime_type, file_size, disposition_type=disposition_type, release_slot_cb=release_slot_cb)
+            return await full_download_file(file_path, safe_name, mime_type, file_size, disposition_type=disposition_type, request=request, release_slot_cb=release_slot_cb)
             
         unit, bytes_range = range_header.strip().split("=", 1)
         if unit.lower() != "bytes":
@@ -1464,7 +1318,7 @@ async def range_download_file(file_path: Path, safe_name: str, mime_type: str | 
 
         session = get_stream_manager().register_stream(file_path, "http-client")
 
-        def iterfile():
+        async def iterfile():
             sent = 0
             interrupted = False
             try:
@@ -1473,21 +1327,23 @@ async def range_download_file(file_path: Path, safe_name: str, mime_type: str | 
                     f.seek(start)
                     bytes_left = chunk_size
                     while bytes_left > 0:
-                        if session.cancel_event.is_set():
-                            print(f"[STREAM] Range stream session {session.session_id} canceled for '{safe_name}'")
+                        if session.cancel_event.is_set() or (request and await request.is_disconnected()):
                             interrupted = True
                             break
                         read_len = min(buffer_size, bytes_left)
-                        data = f.read(read_len)
+                        data = await asyncio.to_thread(f.read, read_len)
                         if not data:
                             break
                         bytes_left -= len(data)
                         sent += len(data)
                         yield data
+            except (asyncio.CancelledError, GeneratorExit, ConnectionResetError, BrokenPipeError):
+                interrupted = True
             except (ValueError, OSError) as e:
                 interrupted = True
                 print(f"[STREAM] Range stream session {session.session_id} closed during read: {e}")
             finally:
+                session.close_file_handle()
                 get_stream_manager().unregister_stream(session)
                 if release_slot_cb:
                     try:
@@ -1510,111 +1366,98 @@ async def range_download_file(file_path: Path, safe_name: str, mime_type: str | 
         print(f"[STREAM] Serving Range 206 ({disposition_type}): bytes {start}-{end}/{file_size} (buffer {buffer_size // 1024}KB) for {safe_name}")
         return StreamingResponse(iterfile(), status_code=206, headers=headers)
     except Exception as e:
-        print(f"[ERR] Range request failed ({e}), falling back to full download")
-        return await full_download_file(file_path, safe_name, mime_type, file_size, disposition_type=disposition_type, release_slot_cb=release_slot_cb)
+        logger.warn("DOWNLOAD", "Range request failed, falling back to full download", details={"Reason": str(e)})
+        return await full_download_file(file_path, safe_name, mime_type, file_size, disposition_type=disposition_type, request=request, release_slot_cb=release_slot_cb)
 
-async def full_download_file(file_path: Path, safe_name: str, mime_type: str | None, file_size: int, disposition_type: str = "inline", etag: str | None = None, release_slot_cb: Any = None):
-    """Ultra-optimized full file download - for small files and .enc files"""
-    print(f"[OUT] Starting full download ({disposition_type}) for: {safe_name}")
+def _get_download_buffer_size() -> int:
+    """Return bounded download stream buffer size (512KB mobile, 1MB desktop)."""
+    try:
+        from app.utils.termux_compat import is_android_environment, is_termux_environment
+        if is_android_environment() or is_termux_environment():
+            return 512 * 1024
+    except Exception:
+        pass
+    return 1024 * 1024
+
+async def full_download_file(file_path: Path, safe_name: str, mime_type: str | None, file_size: int, disposition_type: str = "inline", etag: str | None = None, request: Optional[Request] = None, release_slot_cb: Any = None):
+    """Async-managed full file download with bounded buffers and streaming .enc decryption."""
+    logger.debug("DOWNLOAD", "Starting full download", details={"Type": disposition_type, "Size": file_size})
     session = get_stream_manager().register_stream(file_path, "http-client")
-    
-    STREAM_BUFFER_SIZE = max(65536, min(file_size, 32 * 1024 * 1024, max(65536, file_size // 4)))
-    
-    def stream_file_ultra_optimized(path: Path):
-        print(f"[RETRY] Streaming file: {path}")
-        file_handle = None  # Track file handle for proper cleanup
+
+    max_buf = _get_download_buffer_size()
+    STREAM_BUFFER_SIZE = max(65536, min(file_size, max_buf)) if file_size > 0 else max_buf
+
+    async def stream_file_ultra_optimized(path: Path):
+        file_handle = None
         sent = 0
         interrupted = False
-        
+
         try:
             if path.suffix == ".enc":
-                print("[AUTH] Processing encrypted file")
                 try:
                     metadata_path = path.with_suffix('.enc.meta')
                     metadata = None
-                    
+
                     if metadata_path.exists():
+                        import json
                         with open(metadata_path, "r") as meta_file:
-                            import json
                             metadata = json.load(meta_file)
-                            print(f"[LOCK] Found metadata for encrypted file: {metadata.get('encryption_method', 'legacy')}")
-                    
-                    with open(path, "rb") as file:
-                        encrypted_data = file.read()
-                        print(f"[STATS] Read {len(encrypted_data)} bytes of encrypted data")
-                        
-                        if metadata and metadata.get('encryption_method') == 'streaming':
-                            from app.core.aes_utils import decrypt_file_stream
-                            decrypted_data = decrypt_file_stream(encrypted_data, metadata, chunk_size=1024 * 1024)
-                            print(f"[LOCK] Used streaming decryption for {path.name}")
-                        else:
-                            print(f"[WARN] Cannot decrypt {path.name} - legacy encryption no longer supported")
-                            interrupted = True
-                            yield f"Error: File {path.name} uses unsupported legacy encryption".encode('utf-8')
-                            return
-                        
-                        print(f"OK: Decrypted to {len(decrypted_data)} bytes")
-                        
-                        if metadata and 'original_hash' in metadata:
-                            import hashlib
-                            actual_hash = hashlib.sha256(decrypted_data).hexdigest()
-                            expected_hash = metadata['original_hash']
-                            if actual_hash != expected_hash:
-                                raise Exception(f"File integrity check failed! Expected: {expected_hash}, Got: {actual_hash}")
-                            print(f"OK: File integrity validated successfully")
-                        
-                        data_length = len(decrypted_data)
-                        chunks_sent = 0
-                        for i in range(0, data_length, STREAM_BUFFER_SIZE):
-                            if session.cancel_event.is_set():
+
+                    if not metadata or metadata.get('encryption_method') != 'streaming':
+                        logger.warn("SECURITY", "Cannot decrypt file - legacy encryption no longer supported")
+                        interrupted = True
+                        yield b"Error: File uses unsupported legacy encryption"
+                        return
+
+                    from app.core.aes_utils import iter_decrypt_file_stream
+                    decrypt_gen = iter_decrypt_file_stream(path, metadata, chunk_size=STREAM_BUFFER_SIZE)
+                    try:
+                        while True:
+                            if session.cancel_event.is_set() or (request and await request.is_disconnected()):
                                 interrupted = True
                                 break
-                            chunk_end = min(i + STREAM_BUFFER_SIZE, data_length)
-                            chunk = decrypted_data[i:chunk_end]
-                            chunks_sent += 1
+                            chunk = await asyncio.to_thread(next, decrypt_gen, None)
+                            if chunk is None:
+                                break
                             sent += len(chunk)
-                            print(f"[OUT] Sending chunk {chunks_sent}, size: {len(chunk)} bytes")
                             yield chunk
-                            
+                    finally:
+                        decrypt_gen.close()
+                except (asyncio.CancelledError, GeneratorExit, ConnectionResetError, BrokenPipeError):
+                    interrupted = True
                 except Exception as e:
                     interrupted = True
-                    print(f"[!] AES decryption failed for {path}: {e}")
-                    error_message = f"Error: Failed to decrypt file {path.name}. {str(e)}"
-                    yield error_message.encode('utf-8')
+                    logger.error("DOWNLOAD", "AES decryption failed", details={"Reason": str(e)})
+                    yield f"Error: Failed to decrypt file {path.name}. {str(e)}".encode('utf-8')
             else:
-                print("[FILE] Processing regular file")
                 try:
                     file_handle = open(path, "rb")
                     session.file_handle = file_handle
-                    chunks_sent = 0
                     while True:
-                        if session.cancel_event.is_set():
+                        if session.cancel_event.is_set() or (request and await request.is_disconnected()):
                             interrupted = True
                             break
-                        chunk = file_handle.read(STREAM_BUFFER_SIZE)
+                        chunk = await asyncio.to_thread(file_handle.read, STREAM_BUFFER_SIZE)
                         if not chunk:
                             break
-                        chunks_sent += 1
                         sent += len(chunk)
-                        print(f"[OUT] Sending chunk {chunks_sent}, size: {len(chunk)} bytes")
                         yield chunk
-                    print(f"OK: Completed streaming {chunks_sent} chunks")
+                except (asyncio.CancelledError, GeneratorExit, ConnectionResetError, BrokenPipeError):
+                    interrupted = True
                 except Exception as e:
                     interrupted = True
-                    print(f"[!] File streaming failed for {path}: {e}")
-                    error_message = f"Error: Failed to read file {path.name}. {str(e)}"
-                    yield error_message.encode('utf-8')
+                    logger.error("DOWNLOAD", "File streaming error", details={"Reason": str(e)})
         finally:
+            session.close_file_handle()
             get_stream_manager().unregister_stream(session)
             if file_handle is not None:
                 try:
                     file_handle.close()
-                    print(f"[OK] File handle closed for: {path.name}")
-                except Exception as e:
-                    print(f"[WARN] Error closing file handle: {e}")
+                except Exception:
+                    pass
             if release_slot_cb:
                 try:
-                    release_slot_cb(bytes_transferred=sent, interrupted=interrupted or (file_size > 0 and sent < file_size))
+                    release_slot_cb(bytes_transferred=sent, interrupted=interrupted or (file_size > 0 and path.suffix != ".enc" and sent < file_size))
                 except Exception:
                     pass
 
@@ -1628,27 +1471,24 @@ async def full_download_file(file_path: Path, safe_name: str, mime_type: str | N
                     metadata = json.load(meta_file)
                     if 'original_size' in metadata:
                         final_file_size = int(metadata['original_size'])
-                        print(f"[LOCK] Using original size from metadata: {final_file_size}")
             except Exception as e:
                 print(f"[WARN] Could not read metadata for size: {e}")
-    
+
     headers = {
         "Content-Disposition": f'{disposition_type}; filename="{safe_name}"',
         "Content-Type": mime_type or "application/octet-stream",
         "Accept-Ranges": "bytes",
         "Cache-Control": "public, max-age=86400",
         "X-Accel-Buffering": "no",
-        "X-Download-Type": "ultra-optimized-full",
-        "X-Buffer-Size": "32MB"
+        "X-Download-Type": "async-bounded-full",
+        "X-Buffer-Size": f"{STREAM_BUFFER_SIZE // 1024}KB"
     }
     if etag:
         headers["ETag"] = etag
-    
-    if not file_path.suffix == ".enc":
+
+    if file_path.suffix != ".enc":
         headers["Content-Length"] = str(final_file_size)
-    
-    print(f"[INFO] Response headers: {headers}")
-    
+
     return StreamingResponse(
         stream_file_ultra_optimized(file_path),
         media_type=mime_type or "application/octet-stream",
@@ -1656,13 +1496,13 @@ async def full_download_file(file_path: Path, safe_name: str, mime_type: str | N
     )
 
 async def chunked_download_file(file_path: Path, safe_name: str, mime_type: str | None, file_size: int, request: Request | None = None, disposition_type: str = "inline", release_slot_cb: Any = None):
-    """High-performance chunked file download - for large files (≥250MB) that are not .enc"""
-    CHUNK_SIZE = 16 * 1024 * 1024  # 16MB chunks
-    
+    """Async-managed chunked file download for large files (>=250MB) with bounded 512KB-1MB buffers."""
+    CHUNK_SIZE = _get_download_buffer_size()
+
     range_header = request.headers.get('Range') if request else None
     start = 0
     end = file_size - 1
-    
+
     if range_header:
         try:
             range_match = range_header.replace('bytes=', '').split('-')
@@ -1674,12 +1514,12 @@ async def chunked_download_file(file_path: Path, safe_name: str, mime_type: str 
                 end = min(end, file_size - 1)
         except ValueError:
             pass
-    
+
     content_length = end - start + 1
     session = get_stream_manager().register_stream(file_path, "http-client")
-    
-    def stream_chunks_optimized():
-        """Optimized streaming with larger buffers, StreamManager registration, and proper lifecycle hooks"""
+
+    async def stream_chunks_optimized():
+        """Async streaming with bounded buffers, disconnect detection, and deterministic cleanup."""
         sent = 0
         interrupted = False
         file_handle = None
@@ -1688,22 +1528,25 @@ async def chunked_download_file(file_path: Path, safe_name: str, mime_type: str 
             session.file_handle = file_handle
             file_handle.seek(start)
             remaining = content_length
-            
+
             while remaining > 0:
-                if session.cancel_event.is_set():
+                if session.cancel_event.is_set() or (request and await request.is_disconnected()):
                     interrupted = True
                     break
-                chunk_size = min(CHUNK_SIZE, remaining)
-                chunk = file_handle.read(chunk_size)
+                read_len = min(CHUNK_SIZE, remaining)
+                chunk = await asyncio.to_thread(file_handle.read, read_len)
                 if not chunk:
                     break
                 remaining -= len(chunk)
                 sent += len(chunk)
                 yield chunk
+        except (asyncio.CancelledError, GeneratorExit, ConnectionResetError, BrokenPipeError):
+            interrupted = True
         except Exception as e:
             interrupted = True
-            print(f"[STREAM] Chunked download session {session.session_id} error for '{safe_name}': {e}")
+            logger.error("DOWNLOAD", "Chunked download error", details={"Reason": str(e)})
         finally:
+            session.close_file_handle()
             get_stream_manager().unregister_stream(session)
             if file_handle is not None:
                 try:
@@ -1721,11 +1564,11 @@ async def chunked_download_file(file_path: Path, safe_name: str, mime_type: str 
         "Content-Length": str(content_length),
         "Cache-Control": "public, max-age=86400",
         "X-Accel-Buffering": "no",
-        "X-Download-Type": "high-performance-chunked",
+        "X-Download-Type": "async-bounded-chunked",
         "Accept-Ranges": "bytes",
-        "X-Chunk-Size": "16MB"
+        "X-Chunk-Size": f"{CHUNK_SIZE // 1024}KB"
     }
-    
+
     if range_header:
         headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
         status_code = 206
@@ -1854,6 +1697,7 @@ async def selection_demo():
     return Response("Demo page not found", status_code=404)
 
 @router.post("/clear", name="clear_files")
+@router.post("/api/files/clear", name="clear_files_api_alias")
 async def clear_files():
     """Clear all uploaded files and temporary chunks with enhanced Windows compatibility"""
     from app.core.windows_file_manager import WindowsFileManager
@@ -1923,7 +1767,7 @@ async def clear_files():
             })
         else:
             message = f"Cleared {files_deleted} files and {chunks_deleted} chunks"
-            print(f"[OK] {message}")
+            logger.info("STORAGE", "Cleared uploaded files and chunks", details={"Files": files_deleted, "Chunks": chunks_deleted})
             # Broadcast via file_events WebSocket for instant cross-device sync
             try:
                 broadcast_file_event_sync("clear", "", "")
@@ -1937,7 +1781,7 @@ async def clear_files():
                 "files_locked": 0
             })
     except Exception as e:
-        print(f"[ERR] Error during file clearing: {e}")
+        logger.error("STORAGE", "Error during file clearing", details={"Reason": str(e)})
         # Return a JSON error response instead of crashing
         return JSONResponse(
             status_code=500,
@@ -1972,6 +1816,7 @@ async def cancel_upload_api(filename: Optional[str] = Form(None), parent_path: O
 async def delete_file(filename: str, parent_path: Optional[str] = Form(None), request: Request = None):
     """Delete a specific file with proper error handling and idempotent safety"""
     try:
+        is_prod = os.environ.get("LANVAN_ENV") == "production" or os.environ.get("PRODUCTION") == "true" or os.path.exists("/data/data/com.probz.lanvan")
         safe_name = secure_filename(filename)
         if not safe_name:
             return JSONResponse(
@@ -1987,18 +1832,20 @@ async def delete_file(filename: str, parent_path: Optional[str] = Form(None), re
             except Exception:
                 pass
 
-        print("[REAL DELETE BACKEND]")
-        print(f"timestamp={time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime())}")
-        print(f"filename={filename}")
-        print(f"parent_path={target_parent or ''}")
-
         target_dir = _resolve_target_dir(target_parent)
-        print(f"resolved target_dir={target_dir}")
-
         file_path = target_dir / safe_name
-        print(f"resolved absolute file_path={file_path.resolve()}")
         exists_before_unlink = file_path.exists()
-        print(f"exists_before={exists_before_unlink}")
+
+        if not is_prod:
+            print("[REAL DELETE BACKEND]")
+            print(f"timestamp={time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime())}")
+            print(f"filename={filename}")
+            print(f"parent_path={target_parent or ''}")
+            print(f"resolved target_dir={target_dir}")
+            print(f"resolved absolute file_path={file_path.resolve()}")
+            print(f"exists_before={exists_before_unlink}")
+        else:
+            logger.info("STORAGE", "Delete file requested", details={"Exists": exists_before_unlink})
         
         if not file_path.exists():
             # Check target_dir with unescaped filename or alternate safe_name representations (strictly scoped to target_dir)
@@ -2040,7 +1887,10 @@ async def delete_file(filename: str, parent_path: Optional[str] = Form(None), re
                     await asyncio.sleep(delay)
                 try:
                     file_path.unlink()
-                    print(f"OK: Deleted file: {file_path.name}")
+                    if not is_prod:
+                        print(f"OK: Deleted file: {file_path.name}")
+                    else:
+                        logger.info("STORAGE", "File deleted successfully")
                     deleted = True
                     print("unlink_result=success")
                     break
@@ -2057,7 +1907,7 @@ async def delete_file(filename: str, parent_path: Optional[str] = Form(None), re
                     except Exception:
                         pass
                 except Exception as e2:
-                    print(f"[WARN] Scheduled background deletion for locked file: {e2}")
+                    logger.warn("STORAGE", "Scheduled background deletion for locked file", details={"Reason": str(e2)})
                     # Store only the absolute path so is_pending_deletion() can
                     # perform exact comparison without substring collision.
                     LOCKED_DELETIONS_SET.add(str(file_path))
@@ -2157,6 +2007,33 @@ async def get_upload_status():
         "uploads": detailed_status
     })
 
+
+@router.get("/api/upload/resume-status", name="upload_resume_status")
+async def get_upload_resume_status(
+    filename: str,
+    total_parts: int,
+    file_size: int = 0,
+    chunk_size: int = 0,
+    parent_path: Optional[str] = None
+):
+    """Query persisted/active chunk manifest so interrupted uploads can resume without restarting from zero."""
+    try:
+        validation_result = FileValidator.validate_filename(filename)
+        if not validation_result['valid']:
+            return JSONResponse({"resumable": False, "received_parts": []})
+
+        resolved = UploadPathResolver.resolve(parent_path, filename, UPLOAD_FOLDER)
+        scoped_key = resolved.relative_path.as_posix()
+        ensure_streaming_initialized()
+        assembler = get_streaming_assembler()
+        if not assembler:
+            return JSONResponse({"resumable": False, "received_parts": []})
+
+        state = await asyncio.to_thread(assembler.get_resume_state, scoped_key, total_parts, file_size, chunk_size)
+        return JSONResponse(state)
+    except Exception:
+        return JSONResponse({"resumable": False, "received_parts": []})
+
 @router.post("/upload_chunk", name="upload_chunk")
 async def upload_chunk(
     request: Request,
@@ -2164,7 +2041,9 @@ async def upload_chunk(
     filename: str = Form(...),
     part_number: int = Form(...),
     total_parts: int = Form(None),  # Make optional since adaptive chunking may not know final count
-    parent_path: Optional[str] = Form(None)
+    parent_path: Optional[str] = Form(None),
+    file_size: Optional[int] = Form(None),
+    chunk_size_param: Optional[int] = Form(None, alias="chunk_size")
 ):
     """Handle individual chunk uploads for large files - supports both HTTP and HTTPS with adaptive chunking"""
     try:
@@ -2174,9 +2053,10 @@ async def upload_chunk(
         # [SEARCH] COMPREHENSIVE VALIDATION: Validate upload request using centralized validation
         validation_result = FileValidator.validate_filename(filename)
         if not validation_result['valid']:
+            err_msg = validation_result.get('error') or (validation_result.get('errors') or ['Invalid filename'])[0]
             return JSONResponse(
                 status_code=HTTP_400_BAD_REQUEST,
-                content={"status": "error", "msg": f"Validation failed: {validation_result['error']}"}
+                content={"status": "error", "msg": f"Validation failed: {err_msg}"}
             )
         
         # [SHIELD] PRELIMINARY SECURITY: Basic extension check (full validation at finalization)
@@ -2253,31 +2133,25 @@ async def upload_chunk(
             # Log potential issue but allow overwrite (might be a retry)
             print(f"[WARN] Warning: Chunk {chunk_filename} already exists, overwriting (possible retry)")
         
-        # [STREAM] Ensure streaming assembly is initialized and register file if this is the first chunk
+        # [STREAM] Ensure streaming assembly is initialized and register file if not yet registered
         ensure_streaming_initialized()
-        
-        if part_number == 1 and total_parts:
-            assembler = get_streaming_assembler()
-            if assembler:
-                # Estimate total size as chunk size * total parts (approximation)
-                estimated_size = len(chunk_data) * total_parts
-                assembler.register_file(scoped_key, total_parts, scoped_key, estimated_size)
-                print(f"[STREAM] Registered {scoped_key} for streaming assembly")
-        
-        # [START] ADD CHUNK TO STREAMING ASSEMBLY SYSTEM
+
         assembler = get_streaming_assembler()
+        if assembler and total_parts and scoped_key not in assembler.streaming_files:
+            estimated_size = file_size if (file_size and file_size > 0) else (len(chunk_data) * total_parts)
+            assembler.register_file(scoped_key, total_parts, scoped_key, estimated_size, chunk_size=chunk_size_param or len(chunk_data))
+            print(f"[STREAM] Registered {scoped_key} for streaming assembly")
+
+        # [START] ADD CHUNK TO STREAMING ASSEMBLY SYSTEM (offloaded to thread to keep event loop responsive)
         streaming_result = None
         if assembler:
-            # Add chunk to streaming assembly for real-time processing
-            streaming_result = add_streaming_chunk(scoped_key, part_number, chunk_data)
-            if part_number == 1 or part_number == total_parts or (total_parts and part_number % max(1, total_parts // 10) == 0):
-                print(f"[STREAM] Added chunk {part_number}/{total_parts or '?'} to streaming assembly: {streaming_result.get('status', 'unknown')}")
-            
+            streaming_result = await asyncio.to_thread(add_streaming_chunk, scoped_key, part_number, chunk_data)
+
             # Check if file completed via streaming assembly
-            if streaming_result and streaming_result.get("status") == "completed":
-                print(f"[OK] File completed via streaming assembly: {scoped_key}")
-                
-                # Clean up temp chunks since file is completed via streaming
+            if streaming_result and streaming_result.get("status") == "streaming_completed" or (streaming_result and streaming_result.get("status") == "completed"):
+                logger.log_upload("File completed via streaming assembly", file_ext=logger.extract_safe_ext(safe_filename), status="SUCCESS")
+
+                # Clean up any spilled temp chunks since file is completed via streaming
                 try:
                     pattern = f"{chunk_prefix}.part*"
                     temp_chunks_cleaned = 0
@@ -2285,11 +2159,10 @@ async def upload_chunk(
                         chunk_file.unlink()
                         temp_chunks_cleaned += 1
                     if temp_chunks_cleaned > 0:
-                        print(f"[CLEAN] Cleaned up {temp_chunks_cleaned} temp chunk files for {safe_filename}")
+                        logger.info("STORAGE", "Cleaned up temp chunk files", details={"Count": temp_chunks_cleaned})
                 except Exception as e:
-                    print(f"[WARN] Warning: Could not clean up temp chunks: {e}")
-                
-                # File is already assembled, no need to save chunk to temp folder
+                    logger.warn("STORAGE", "Could not clean up temp chunks", details={"Reason": str(e)})
+
                 return JSONResponse(content={
                     "status": "streaming_completed",
                     "msg": f"File {safe_filename} completed via streaming assembly",
@@ -2300,23 +2173,39 @@ async def upload_chunk(
                     "file_size": streaming_result.get("size", 0),
                     "protocol": "HTTPS" if is_https else "HTTP"
                 })
-        
-        # [RETRY] FALLBACK: Save chunk to temp folder (for traditional assembly if streaming fails)
-        # This maintains backward compatibility while adding streaming assembly
-        
-        # Save the chunk with error handling
-        try:
+
+            # Streaming accepted chunk in-memory/to-.tmp: skip duplicate .partN disk write
+            if streaming_result and streaming_result.get("status") == "chunk_added":
+                chunk_size_mb = chunk_size / (1024 * 1024)
+                total_parts_msg = f"/{total_parts}" if total_parts else ""
+                response_data = {
+                    "status": "success",
+                    "msg": f"Chunk {part_number}{total_parts_msg} uploaded ({chunk_size_mb:.1f}MB)",
+                    "part_number": part_number,
+                    "total_parts": total_parts,
+                    "chunk_size_mb": round(chunk_size_mb, 1),
+                    "chunk_written_size": chunk_size,
+                    "free_space_mb": round(free / (1024 * 1024), 1),
+                    "protocol": "HTTPS" if is_https else "HTTP",
+                    "streaming_status": streaming_result.get("status", "chunk_added")
+                }
+                if "progress" in streaming_result:
+                    response_data["streaming_progress"] = streaming_result["progress"]
+                return JSONResponse(content=response_data)
+
+        # [RETRY] FALLBACK: Save chunk to temp folder only when streaming fell back to disk
+        def _write_disk_chunk():
             with open(chunk_path, "wb") as f:
                 f.write(chunk_data)
-            
-            # Verify the file was written correctly
             if not chunk_path.exists():
                 raise OSError(f"Failed to create chunk file {chunk_filename}")
-            
-            written_size = chunk_path.stat().st_size
-            if written_size != chunk_size:
-                raise OSError(f"Chunk size mismatch: expected {chunk_size}, written {written_size}")
-                
+            w_size = chunk_path.stat().st_size
+            if w_size != chunk_size:
+                raise OSError(f"Chunk size mismatch: expected {chunk_size}, written {w_size}")
+            return w_size
+
+        try:
+            written_size = await asyncio.to_thread(_write_disk_chunk)
         except OSError as e:
             return JSONResponse(
                 status_code=500,
@@ -2363,7 +2252,9 @@ async def finalize_upload(
     filename: str = Form(...),
     total_parts: int = Form(...),
     encrypt: bool = Form(False),
-    parent_path: Optional[str] = Form(None)
+    parent_path: Optional[str] = Form(None),
+    expected_size: Optional[int] = Form(None),
+    expected_sha256: Optional[str] = Form(None)
 ):
     """Combine all chunks into final file - supports streaming assembly with failsafe fallback"""
     # Initialise identity variables before the try block so that every exception
@@ -2403,46 +2294,37 @@ async def finalize_upload(
         
         # [START] ENHANCED: Check streaming assembly status first
         if assembler:
-            # Check if file was completed via streaming assembly
             streaming_status = check_streaming_status(scoped_key)
-            print(f"[SEARCH] Streaming assembly status: {streaming_status}")
-            
             if streaming_status and streaming_status.get('status') == 'ready':
-                # File completed via streaming assembly
                 file_info = get_assembled_file(scoped_key)
                 if file_info and file_info.get('status') == 'ready':
                     streaming_completed = True
                     final_path = Path(file_info['path'])
-                    print(f"[OK] File completed via streaming assembly: {scoped_key}")
-                    print(f"   [DIR] Path: {final_path}")
-                    print(f"   [STATS] Size: {final_path.stat().st_size:,} bytes")
+                    logger.info("UPLOAD", "File completed via streaming assembly", op_id=scoped_key)
         
-        # Second, check if streaming-assembled file already exists (legacy check)
         potential_streaming_file = resolved.full_path
         if not streaming_completed and potential_streaming_file.exists():
-            print(f"[STREAM] Found legacy streaming-assembled file: {scoped_key}")
             streaming_completed = True
             final_path = potential_streaming_file
             
-            # [START] Check if background processing was completed during streaming
             if assembler:
                 status = assembler.check_status(scoped_key)
                 if status and status.get('validation_result'):
                     validation_from_background = status['validation_result']
                     background_processing_done = True
-                    print(f"[FAST] Background processing completed during upload - no additional processing needed!")
+                    logger.info("UPLOAD", "Background validation complete", op_id=scoped_key)
         
-        print(f"[SEARCH] Streaming completed: {streaming_completed}")
-        print(f"[SEARCH] Background processing done: {background_processing_done}")
-        print(f"[SEARCH] Final path: {final_path}")
-        
-        # [RETRY] Failsafe: Use traditional chunk combination if streaming didn't complete
         if not streaming_completed:
-            print(f"[RETRY] Using traditional chunk assembly for {scoped_key}")
-            
+            logger.info("UPLOAD", "Using fallback chunk assembly", op_id=scoped_key)
+
+            # Check if streaming assembly already wrote chunks 1..last_assembled_chunk to .tmp
+            partial_sf = assembler.streaming_files.get(scoped_key) if assembler else None
+            partial_tmp = partial_sf.temp_path if (partial_sf and partial_sf.temp_path and partial_sf.temp_path.exists()) else None
+            start_part = (partial_sf.last_assembled_chunk + 1) if (partial_sf and partial_tmp and partial_sf.last_assembled_chunk > 0) else 1
+
             # [START] Auto-detect actual chunks (adaptive chunked upload support)
             chunk_files = []
-            part_num = 1
+            part_num = start_part
             while True:
                 chunk_path = TEMP_CHUNKS_FOLDER / f"{chunk_prefix}.part{part_num}"
                 if chunk_path.exists():
@@ -2450,12 +2332,11 @@ async def finalize_upload(
                     part_num += 1
                 else:
                     break
-            
+
             actual_chunks = len(chunk_files)
-            
+
             # If no chunks found but streaming was expected, assume streaming completed successfully
-            if actual_chunks == 0 and assembler:
-                # Check if streaming file was created
+            if actual_chunks == 0 and not partial_tmp and assembler:
                 potential_file = resolved.full_path
                 if potential_file.exists():
                     print(f"[STREAM] Found streaming-assembled file: {scoped_key}")
@@ -2466,102 +2347,92 @@ async def finalize_upload(
                         status_code=HTTP_400_BAD_REQUEST,
                         content={"status": "error", "msg": "No chunks found and no streaming file exists"}
                     )
-            
+
             if not streaming_completed:
-                if actual_chunks == 0:
+                if actual_chunks == 0 and not partial_tmp:
                     return JSONResponse(
                         status_code=HTTP_400_BAD_REQUEST,
                         content={"status": "error", "msg": "No chunks found for this file"}
                     )
-                
+
                 # Ensure target directory exists BEFORE attempting to open temporary assembly file
                 resolved.target_directory.mkdir(parents=True, exist_ok=True)
 
-                # Determine final filename
+                # Determine final filename and staging path
                 final_filename = safe_filename + ".enc" if encrypt else safe_filename
-                final_path = resolved.target_directory / f"{final_filename}.chunk.tmp"
-                
-                # [START] Fast chunk combination with proper error handling
-                with open(final_path, "wb") as final_file:
-                    for part_num, chunk_path in chunk_files:
-                        if not chunk_path.exists():
-                            # Clean up partial chunks and final file
-                            if final_path.exists():
-                                final_path.unlink()
-                            for _, clean_chunk_path in chunk_files:
-                                if clean_chunk_path.exists():
-                                    clean_chunk_path.unlink()
-                            
-                            return JSONResponse(
-                                status_code=HTTP_400_BAD_REQUEST,
-                                content={"status": "error", "msg": f"Missing chunk {part_num}"}
-                            )
-                        
-                        # Read chunk data
-                        chunk_data = chunk_path.read_bytes()
-                        
-                        # Encrypt if requested with error handling
-                        if encrypt:
-                            try:
-                                # Use secure session-based encryption for temporary chunks
-                                chunk_data, session_key, session_iv = encrypt_session_data(chunk_data)
-                                # Note: For production use, you'd want to store session_key and session_iv securely
-                                # For now, this is just for demonstration - chunks are temporary
-                            except Exception as encrypt_error:
-                                print(f"[!] AES encryption failed for chunk {part_num}: {encrypt_error}")
-                                # Clean up and return error
-                                if final_path.exists():
-                                    final_path.unlink()
-                                for _, clean_chunk_path in chunk_files:
-                                    if clean_chunk_path.exists():
-                                        clean_chunk_path.unlink()
-                                
-                                return JSONResponse(
-                                    status_code=HTTP_400_BAD_REQUEST,
-                                    content={"status": "error", "msg": f"AES encryption failed: {encrypt_error}"}
-                                )
-                        
-                        # Write to final file
-                        final_file.write(chunk_data)
-                
-                # Clean up temporary chunks using actual chunks found
-                for _, chunk_path in chunk_files:
-                    if chunk_path.exists():
-                        chunk_path.unlink()
-                
-                # Atomically move .chunk.tmp to the actual final destination
-                actual_final_path = resolved.target_directory / final_filename
-                if final_path != actual_final_path and final_path.exists():
+                staging_path = partial_tmp if partial_tmp else (resolved.target_directory / f"{final_filename}.chunk.tmp")
+                open_mode = "ab" if partial_tmp else "wb"
+
+                def _assemble_and_commit_sync():
                     import shutil
-                    if actual_final_path.exists():
+                    from pathlib import PurePosixPath
+                    from app.core.version_manager import VersionManager
+
+                    with open(staging_path, open_mode) as final_file:
+                        for p_num, c_path in chunk_files:
+                            if not c_path.exists():
+                                if staging_path.exists():
+                                    staging_path.unlink(missing_ok=True)
+                                for _, clean_c in chunk_files:
+                                    if clean_c.exists():
+                                        clean_c.unlink(missing_ok=True)
+                                return {"error": f"Missing chunk {p_num}", "status_code": HTTP_400_BAD_REQUEST}
+
+                            if encrypt:
+                                try:
+                                    c_data = c_path.read_bytes()
+                                    c_data, _, _ = encrypt_session_data(c_data)
+                                    final_file.write(c_data)
+                                except Exception as encrypt_error:
+                                    if staging_path.exists():
+                                        staging_path.unlink(missing_ok=True)
+                                    for _, clean_c in chunk_files:
+                                        if clean_c.exists():
+                                            clean_c.unlink(missing_ok=True)
+                                    return {"error": f"AES encryption failed: {encrypt_error}", "status_code": HTTP_400_BAD_REQUEST}
+                            else:
+                                # Buffered streaming copy avoids loading full chunks into RAM
+                                with open(c_path, "rb") as cf:
+                                    shutil.copyfileobj(cf, final_file, length=1024 * 1024)
+
+                    # Clean up temporary chunks
+                    for _, c_path in chunk_files:
+                        if c_path.exists():
+                            c_path.unlink(missing_ok=True)
+
+                    # Atomically move staging file to final destination
+                    actual_final = resolved.target_directory / final_filename
+                    if staging_path != actual_final and staging_path.exists():
+                        if actual_final.exists():
+                            try:
+                                actual_final.unlink()
+                            except Exception:
+                                pass
                         try:
-                            actual_final_path.unlink()
+                            staging_path.replace(actual_final)
                         except Exception:
-                            pass
-                    try:
-                        final_path.replace(actual_final_path)
-                    except Exception:
-                        shutil.move(str(final_path), str(actual_final_path))
-                
-                final_path = actual_final_path
-                
-                if not final_path.exists():
-                    return JSONResponse(
-                        status_code=HTTP_500_INTERNAL_SERVER_ERROR,
-                        content={"status": "error", "msg": "Final file assembly failed: Destination file missing after assembly"}
+                            shutil.move(str(staging_path), str(actual_final))
+
+                    if not actual_final.exists():
+                        return {"error": "Final file assembly failed: Destination file missing after assembly", "status_code": HTTP_500_INTERNAL_SERVER_ERROR}
+
+                    clean_target_dir = str(resolved.relative_path.parent) if resolved.relative_path.parent != PurePosixPath(".") else ""
+                    VersionManager.create_version_transaction(
+                        target_dir=clean_target_dir,
+                        filename=final_filename,
+                        incoming_file_path=actual_final,
+                        uploaded_by="chunk_assembly",
+                        change_type="uploaded"
                     )
-                
-                # Register completed file with VersionManager
-                from pathlib import PurePosixPath
-                from app.core.version_manager import VersionManager
-                clean_target_dir = str(resolved.relative_path.parent) if resolved.relative_path.parent != PurePosixPath(".") else ""
-                VersionManager.create_version_transaction(
-                    target_dir=clean_target_dir,
-                    filename=final_filename,
-                    incoming_file_path=final_path,
-                    uploaded_by="chunk_assembly",
-                    change_type="uploaded"
-                )
+                    return {"final_path": actual_final}
+
+                assemble_res = await asyncio.to_thread(_assemble_and_commit_sync)
+                if "error" in assemble_res:
+                    return JSONResponse(
+                        status_code=assemble_res.get("status_code", HTTP_400_BAD_REQUEST),
+                        content={"status": "error", "msg": assemble_res["error"]}
+                    )
+                final_path = assemble_res["final_path"]
         
         else:
             # Streaming assembly completed - just verify the file exists
@@ -2627,18 +2498,39 @@ async def finalize_upload(
                     }
                 )
         
-        # [SHIELD] ENHANCED SECURITY: Validate the assembled file (skip if already done in background)
+        # [VERIFY] Verify received file size and optional SHA-256 before marking transfer successful
+        if final_path and final_path.exists() and not encrypt:
+            actual_size = final_path.stat().st_size
+            if expected_size is not None and expected_size > 0 and actual_size != expected_size:
+                final_path.unlink(missing_ok=True)
+                if assembler and scoped_key:
+                    assembler.cleanup(scoped_key)
+                return JSONResponse(
+                    status_code=HTTP_400_BAD_REQUEST,
+                    content={
+                        "status": "error",
+                        "msg": f"Transfer integrity check failed: expected {expected_size} bytes, got {actual_size} bytes"
+                    }
+                )
+            if expected_sha256:
+                from app.core.version_manager import _compute_sha256
+                actual_hash = await asyncio.to_thread(_compute_sha256, final_path)
+                if actual_hash.lower() != expected_sha256.strip().lower():
+                    final_path.unlink(missing_ok=True)
+                    if assembler and scoped_key:
+                        assembler.cleanup(scoped_key)
+                    return JSONResponse(
+                        status_code=HTTP_400_BAD_REQUEST,
+                        content={"status": "error", "msg": "Transfer integrity check failed: SHA-256 checksum mismatch"}
+                    )
+
+        # [SHIELD] ENHANCED SECURITY: Validate the assembled file (offloaded to thread)
         try:
             if background_processing_done and validation_from_background:
-                # [START] Use validation results from background processing - massive time savings!
-                print(f"[FAST] Using background validation results - skipping duplicate processing!")
                 security_check = validation_from_background
             elif final_path:
-                #  Traditional validation (slower)
-                print(f"[RETRY] Performing security validation (no background processing available)")
-                security_check = FileValidator.validate_uploaded_file(final_path, filename, is_https=is_https)
+                security_check = await asyncio.to_thread(FileValidator.validate_uploaded_file, final_path, filename, is_https=is_https)
             else:
-                # No final_path available
                 security_check = {'valid': False, 'errors': ['File path not available']}
             
             # Handle case where security_check might be a string (error message)
@@ -2651,6 +2543,7 @@ async def finalize_upload(
                     final_path.unlink()
                     
                 errors = security_check.get('errors', ['Security validation failed'])
+                logger.warn("SECURITY", "Security check failed", details={"Reason": errors[0] if errors else "Unknown"})
                 return JSONResponse(
                     status_code=HTTP_403_FORBIDDEN,
                     content={
@@ -2666,7 +2559,7 @@ async def finalize_upload(
                 )
                 
         except Exception as validation_error:
-            print(f"[WARN] Security validation error for {final_path.name if final_path else 'unknown file'}: {validation_error}")
+            logger.error("SECURITY", "Security validation exception", details={"Reason": str(validation_error)})
             # If validation fails, delete the file as a precaution
             if final_path and final_path.exists():
                 final_path.unlink()
@@ -2684,18 +2577,13 @@ async def finalize_upload(
         if final_path:
             background_tasks.add_task(scan_file, final_path)
         
-        # Clean up streaming registration if applicable.
-        # Use scoped_key (e.g. "Inside/A") and chunk_prefix (e.g. "Inside__A")
-        # — the same identifiers used during registration and chunk storage.
+        # Clean up streaming registration if applicable
         if assembler and scoped_key:
             try:
                 status = assembler.check_status(scoped_key)
                 if status.get("status") != "not_found":
                     assembler.cleanup(scoped_key)
 
-                    # Clean up temp chunk files using the scoped prefix so that
-                    # ROOT/A chunks ("A.part*") and Inside/A chunks ("Inside__A.part*")
-                    # are never confused.
                     if streaming_completed and chunk_prefix:
                         try:
                             pattern = f"{chunk_prefix}.part*"
@@ -2704,12 +2592,11 @@ async def finalize_upload(
                                 chunk_file.unlink()
                                 temp_chunks_cleaned += 1
                             if temp_chunks_cleaned > 0:
-                                print(f"[CLEAN] Cleaned up {temp_chunks_cleaned} temp chunk files for {scoped_key}")
+                                logger.info("STORAGE", "Cleaned up temp chunk files", details={"Count": temp_chunks_cleaned})
                         except Exception as cleanup_error:
-                            print(f"[WARN] Could not clean up temp chunks for {scoped_key}: {cleanup_error}")
+                            logger.warn("STORAGE", "Could not clean up temp chunks", details={"Reason": str(cleanup_error)})
 
             except AttributeError:
-                # Assembler doesn't have these methods, skip cleanup
                 pass
         
         # Success response with security confirmation
@@ -2869,7 +2756,7 @@ async def upload_folder(
                 safe_parts = [p for p in safe_parts if p]  # remove empty after sanitization
 
                 if not safe_parts:
-                    print(f"[WARN] upload_folder: skipping file with unresolvable path: {file.filename}")
+                    logger.warn("UPLOAD", "upload_folder: skipping file with unresolvable path")
                     failed_files.append(file.filename or '')
                     continue
 
@@ -2879,7 +2766,7 @@ async def upload_folder(
                 try:
                     final_path.resolve().relative_to(folder_path.resolve())
                 except ValueError:
-                    print(f"[ERR] upload_folder: path traversal blocked for: {file.filename}")
+                    logger.warn("SECURITY", "upload_folder: path traversal blocked")
                     failed_files.append(file.filename or '')
                     continue
 
@@ -2890,7 +2777,7 @@ async def upload_folder(
                 uploaded_files.append(str(final_path.relative_to(UPLOAD_FOLDER)))
                 
         except Exception as e:
-            print(f"[ERR] Failed to upload file {file.filename}: {e}")
+            logger.error("UPLOAD", "Failed to upload folder file", details={"Reason": str(e)})
             failed_files.append(file.filename)
     
     # Broadcast via file_events WebSocket for instant cross-device sync
@@ -3211,12 +3098,11 @@ async def move_file(filename: str = Form(...), destination: str = Form(...), sou
         # WinError 32: file locked by another process (e.g. currently being streamed/previewed)
         winerr = getattr(e, 'winerror', None)
         if winerr == 32 or 'being used by another process' in str(e):
-            print(f"[WARN] Move blocked: '{safe_filename}' is locked (streaming/open). Retrying after gc...")
             gc.collect()
             time.sleep(0.1)
             try:
                 shutil.move(str(src_path), str(dst_path))
-                print(f"[MOVE] Moved '{safe_filename}' to '{destination}' on retry")
+                logger.info("STORAGE", "File moved on retry")
                 broadcast_file_event_sync("move", destination or "", safe_filename)
                 return JSONResponse(content={
                     "status": "success",
@@ -3231,7 +3117,7 @@ async def move_file(filename: str = Form(...), destination: str = Form(...), sou
                 "msg": f"Cannot move '{safe_filename}' — it is currently open or being streamed. Close the preview and try again.",
                 "file_locked": True
             })
-        print(f"[ERR] Move error: {e}")
+        logger.error("STORAGE", "Move error", details={"Reason": str(e)})
         return JSONResponse(status_code=500, content={
             "status": "error",
             "msg": f"Failed to move file: {e}"
@@ -3350,12 +3236,12 @@ async def delete_folder(folder_path: str):
         except Exception:
             shutil.rmtree(folder_path_obj, ignore_errors=True)
 
-        print(f"[OK] Deleted folder: {folder_path}")
+        logger.info("STORAGE", "Deleted folder")
         broadcast_file_event_sync("delete_folder", folder_path, folder_path)
         return JSONResponse(content={
             "status": "success",
             "msg": f"Folder '{folder_path}' deleted successfully"
         })
     except Exception as e:
-        print(f"[ERR] Failed to delete folder {folder_path}: {e}")
+        logger.error("STORAGE", "Failed to delete folder", details={"Reason": str(e)})
         return JSONResponse(status_code=500, content={"status": "error", "msg": f"Failed to delete folder: {str(e)}"})

@@ -19,7 +19,7 @@ from typing import Optional, Tuple, Dict, Any
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
-from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives import hashes, padding as sym_padding
 from app.core.metadata_protection import (
     create_http_safe_upload_params, 
     encrypt_metadata, 
@@ -672,6 +672,51 @@ def decrypt_file_stream(encrypted_data: bytes, metadata: Dict[str, str], user_pa
     
     # Remove padding from the final result
     return unpad(decrypted_padded_data)
+
+
+def iter_decrypt_file_stream(file_path, metadata: Dict[str, str], user_password: Optional[str] = None, chunk_size: int = 512 * 1024):
+    """
+    Yields decrypted plaintext chunks from an AES-256-CBC encrypted file without
+    loading the entire ciphertext or plaintext into memory.
+    """
+    salt_hex = metadata.get('salt')
+    iv_hex = metadata.get('iv')
+    key_derivation = metadata.get('key_derivation', 'random')
+
+    if not salt_hex or not iv_hex:
+        raise ValueError("Missing salt or iv in metadata")
+
+    salt = bytes.fromhex(salt_hex)
+    iv = bytes.fromhex(iv_hex)
+
+    if key_derivation == 'password':
+        if not user_password:
+            raise ValueError("Password required for password-encrypted file")
+        key, _ = generate_secure_key(user_password, salt)
+    else:
+        raise ValueError("Cannot decrypt random-key encrypted file without session key storage")
+
+    cipher = Cipher(algorithms.AES(key), modes.CBC(iv), backend=default_backend())
+    decryptor = cipher.decryptor()
+    unpadder = sym_padding.PKCS7(128).unpadder()
+
+    with open(file_path, "rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            plain_chunk = unpadder.update(decryptor.update(chunk))
+            if plain_chunk:
+                yield plain_chunk
+
+        tail = decryptor.finalize()
+        if tail:
+            plain_tail = unpadder.update(tail)
+            if plain_tail:
+                yield plain_tail
+        final_plain = unpadder.finalize()
+        if final_plain:
+            yield final_plain
 
 #  Secure session-based encryption functions for temporary use
 def encrypt_session_data(data: bytes, session_key: Optional[bytes] = None) -> Tuple[bytes, bytes, bytes]:
