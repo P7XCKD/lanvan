@@ -31,8 +31,8 @@ data class LanNetworkState(
  *
  * Cellular-only and loopback interfaces are explicitly rejected.
  */
-private var cachedNetworkState: LanNetworkState? = null
-private var lastNetworkCheckTime: Long = 0L
+@Volatile private var cachedNetworkState: LanNetworkState? = null
+@Volatile private var lastNetworkCheckTime: Long = 0L
 
 fun invalidateLanNetworkCache() {
     cachedNetworkState = null

@@ -52,7 +52,7 @@
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="Lanvan is completely free to use"
+        android:text="Lanvan is completely free &amp; open-source"
         android:textColor="@color/text_primary"
         android:textSize="16sp"
         android:textStyle="bold"
@@ -62,126 +62,18 @@
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="If you find Lanvan helpful, optional support helps keep the project free, open-source, and independent."
+        android:text="If you find Lanvan helpful, consider starring the GitHub repository. Every star represents trust and appreciation for Lanvan."
         android:textColor="@color/text_muted"
         android:textSize="13sp"
         android:gravity="center"
         android:lineSpacingExtra="3dp"
         android:layout_marginBottom="20dp" />
 
-    <!-- SUPPORT TIERS GRID -->
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="horizontal"
-        android:layout_marginBottom="20dp">
-
-        <!-- TIER 1: SUPPORTER -->
-        <LinearLayout
-            android:id="@+id/tier_card_49"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:orientation="vertical"
-            android:gravity="center"
-            android:background="@drawable/bg_card_sub"
-            android:padding="14dp"
-            android:layout_marginEnd="6dp"
-            android:clickable="true"
-            android:focusable="true">
-
-            <TextView
-                android:id="@+id/txt_tier_val_49"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="--"
-                android:textColor="@color/text_primary"
-                android:textSize="18sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:id="@+id/txt_tier_name_49"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="Supporter"
-                android:textColor="@color/text_muted"
-                android:textSize="12sp"
-                android:layout_marginTop="2dp" />
-        </LinearLayout>
-
-        <!-- TIER 2: SPONSOR (DEFAULT ACTIVE) -->
-        <LinearLayout
-            android:id="@+id/tier_card_159"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:orientation="vertical"
-            android:gravity="center"
-            android:background="@drawable/bg_card_sub"
-            android:padding="14dp"
-            android:layout_marginStart="3dp"
-            android:layout_marginEnd="3dp"
-            android:clickable="true"
-            android:focusable="true">
-
-            <TextView
-                android:id="@+id/txt_tier_val_159"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="--"
-                android:textColor="@color/primary_accent_blue"
-                android:textSize="18sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:id="@+id/txt_tier_name_159"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="Sponsor"
-                android:textColor="@color/primary_accent_blue"
-                android:textSize="12sp"
-                android:layout_marginTop="2dp" />
-        </LinearLayout>
-
-        <!-- TIER 3: PATRON -->
-        <LinearLayout
-            android:id="@+id/tier_card_399"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:orientation="vertical"
-            android:gravity="center"
-            android:background="@drawable/bg_card_sub"
-            android:padding="14dp"
-            android:layout_marginStart="6dp"
-            android:clickable="true"
-            android:focusable="true">
-
-            <TextView
-                android:id="@+id/txt_tier_val_399"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="--"
-                android:textColor="@color/text_primary"
-                android:textSize="18sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:id="@+id/txt_tier_name_399"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="Patron"
-                android:textColor="@color/text_muted"
-                android:textSize="12sp"
-                android:layout_marginTop="2dp" />
-        </LinearLayout>
-    </LinearLayout>
-
     <Button
         android:id="@+id/btn_confirm_support"
         android:layout_width="match_parent"
         android:layout_height="48dp"
-        android:text="Continue"
+        android:text="Star on GitHub"
         android:textAllCaps="false"
         android:textColor="#041E49"
         android:textSize="14sp"

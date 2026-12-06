@@ -34,17 +34,6 @@ import androidx.core.content.FileProvider
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
 import com.google.android.material.bottomsheet.BottomSheetDialog
-import com.android.billingclient.api.AcknowledgePurchaseParams
-import com.android.billingclient.api.BillingClient
-import com.android.billingclient.api.BillingClientStateListener
-import com.android.billingclient.api.BillingFlowParams
-import com.android.billingclient.api.BillingResult
-import com.android.billingclient.api.ConsumeParams
-import com.android.billingclient.api.ProductDetails
-import com.android.billingclient.api.Purchase
-import com.android.billingclient.api.PurchasesUpdatedListener
-import com.android.billingclient.api.QueryProductDetailsParams
-import com.android.billingclient.api.QueryPurchasesParams
 import android.util.Log
 import java.io.File
 import java.net.Inet4Address
@@ -173,8 +162,6 @@ class MainActivity : AppCompatActivity() {
         btnManageStorage = findViewById(R.id.btn_manage_storage)
         cardSupportLanvan = findViewById(R.id.card_support_lanvan)
         btnSupportLanvan = findViewById(R.id.btn_support_lanvan)
-
-        setupBillingClient()
 
         val sharedPrefs = getSharedPreferences("lanvan_prefs", Context.MODE_PRIVATE)
 
@@ -318,6 +305,8 @@ class MainActivity : AppCompatActivity() {
             handleStatusUpdate(ServerService.STATUS_RUNNING)
             lanFallbackHandler.removeCallbacks(lanFallbackRunnable)
             lanFallbackHandler.postDelayed(lanFallbackRunnable, 1500)
+        } else if (ServerService.isStarting) {
+            currentState = ServerState.STARTING
         } else {
             currentState = ServerState.STOPPED
             handleStatusUpdate(ServerService.STATUS_STOPPED)
@@ -357,12 +346,11 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         networkCallback?.let {
-            connectivityManager?.unregisterNetworkCallback(it)
+            try {
+                connectivityManager?.unregisterNetworkCallback(it)
+            } catch (_: Exception) {}
         }
         lanFallbackHandler.removeCallbacks(lanFallbackRunnable)
-        if (::billingClient.isInitialized) {
-            billingClient.endConnection()
-        }
     }
 
     private fun setupNetworkCallback() {
@@ -371,6 +359,7 @@ class MainActivity : AppCompatActivity() {
             override fun onAvailable(network: Network) {
                 runOnUiThread {
                     com.probz.lanvan.invalidateLanNetworkCache()
+                    if (currentState == ServerState.STARTING || currentState == ServerState.STOPPING) return@runOnUiThread
                     val status = if (currentState == ServerState.RUNNING) ServerService.STATUS_RUNNING else ServerService.STATUS_STOPPED
                     handleStatusUpdate(status)
                 }
@@ -379,6 +368,7 @@ class MainActivity : AppCompatActivity() {
             override fun onLost(network: Network) {
                 runOnUiThread {
                     com.probz.lanvan.invalidateLanNetworkCache()
+                    if (currentState == ServerState.STARTING || currentState == ServerState.STOPPING) return@runOnUiThread
                     val status = if (currentState == ServerState.RUNNING) ServerService.STATUS_RUNNING else ServerService.STATUS_STOPPED
                     handleStatusUpdate(status)
                 }
@@ -424,10 +414,15 @@ class MainActivity : AppCompatActivity() {
             putExtra("USE_HTTPS", useHttps.toString())
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(intent)
-        } else {
-            startService(intent)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(intent)
+            } else {
+                startService(intent)
+            }
+        } catch (e: Exception) {
+            currentState = ServerState.STOPPED
+            Toast.makeText(this, "Unable to start server in background. Please keep app open.", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -435,7 +430,9 @@ class MainActivity : AppCompatActivity() {
         val intent = Intent(this, ServerService::class.java).apply {
             action = ServerService.ACTION_STOP
         }
-        startService(intent)
+        try {
+            startService(intent)
+        } catch (_: Exception) {}
 
         val sharedPrefs = getSharedPreferences("lanvan_prefs", Context.MODE_PRIVATE)
         if (sharedPrefs.getBoolean("auto_clear_storage", false)) {
@@ -1393,308 +1390,34 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ==================================================
+    // GITHUB SUPPORT SHEET (NO PLAY STORE BILLING)
     // ==================================================
-    // GOOGLE PLAY BILLING IMPLEMENTATION
-    // ==================================================
 
-    companion object {
-        const val PRODUCT_SUPPORTER = "lanvan_supporter"
-        const val PRODUCT_SPONSOR = "lanvan_sponsor_2"
-        const val PRODUCT_PATRON = "lanvan_patron_3"
-    }
-
-    private lateinit var billingClient: BillingClient
-    private val productDetailsMap = mutableMapOf<String, ProductDetails>()
-    private var isBillingConnected = false
-
-    private fun getBillingErrorMessage(responseCode: Int, debugMessage: String?): String {
-        val base = when (responseCode) {
-            BillingClient.BillingResponseCode.SERVICE_TIMEOUT -> "Google Play connection timed out"
-            BillingClient.BillingResponseCode.FEATURE_NOT_SUPPORTED -> "Google Play Billing is not supported on this device"
-            BillingClient.BillingResponseCode.SERVICE_DISCONNECTED -> "Google Play service disconnected. Please retry"
-            BillingClient.BillingResponseCode.SERVICE_UNAVAILABLE -> "Google Play service is currently unavailable"
-            BillingClient.BillingResponseCode.BILLING_UNAVAILABLE -> "Google Play Billing is unavailable for this account/region"
-            BillingClient.BillingResponseCode.ITEM_UNAVAILABLE -> "Product is not available for purchase in this region"
-            BillingClient.BillingResponseCode.DEVELOPER_ERROR -> "Google Play configuration error"
-            BillingClient.BillingResponseCode.ERROR -> "Google Play encountered an error during transaction"
-            BillingClient.BillingResponseCode.NETWORK_ERROR -> "Network error connecting to Google Play"
-            else -> "Purchase could not be completed (Code $responseCode)"
+    private fun openGitHubRepository() {
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/p7xckd/lanvan")).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        } catch (e: Exception) {
+            Toast.makeText(this, "Could not open browser for github.com/p7xckd/lanvan", Toast.LENGTH_SHORT).show()
         }
-        return if (!debugMessage.isNullOrBlank()) "$base ($debugMessage)" else base
-    }
-
-    private val purchasesUpdatedListener = PurchasesUpdatedListener { billingResult, purchases ->
-        Log.i("Billing", "[BILLING] Purchase callback\nResponseCode: ${billingResult.responseCode}\nDebugMessage: ${billingResult.debugMessage}")
-        if (billingResult.responseCode == BillingClient.BillingResponseCode.OK && purchases != null) {
-            for (purchase in purchases) {
-                handlePurchase(purchase)
-            }
-        } else if (billingResult.responseCode == BillingClient.BillingResponseCode.USER_CANCELED) {
-            Log.i("Billing", "[BILLING] Purchase state: CANCELED")
-        } else if (billingResult.responseCode == BillingClient.BillingResponseCode.ITEM_ALREADY_OWNED) {
-            Log.i("Billing", "[BILLING] Item already owned. Consuming existing purchase...")
-            queryAndConsumeExistingPurchases()
-        } else {
-            val errorMsg = getBillingErrorMessage(billingResult.responseCode, billingResult.debugMessage)
-            Log.e("Billing", "[BILLING] Purchase failed: ${billingResult.responseCode} ($errorMsg)")
-            Toast.makeText(this, errorMsg, Toast.LENGTH_LONG).show()
-        }
-    }
-
-    private fun setupBillingClient() {
-        Log.i("Billing", "[BILLING] Initializing")
-        billingClient = BillingClient.newBuilder(this)
-            .setListener(purchasesUpdatedListener)
-            .enablePendingPurchases()
-            .build()
-
-        billingClient.startConnection(object : BillingClientStateListener {
-            override fun onBillingSetupFinished(billingResult: BillingResult) {
-                if (billingResult.responseCode == BillingClient.BillingResponseCode.OK) {
-                    isBillingConnected = true
-                    Log.i("Billing", "[BILLING] Connected\nResponseCode: OK")
-                    queryProducts()
-                    queryAndConsumeExistingPurchases()
-                } else {
-                    isBillingConnected = false
-                    Log.w("Billing", "[BILLING] Connection failed\nResponseCode: ${billingResult.responseCode}\nDebugMessage: ${billingResult.debugMessage}")
-                }
-            }
-
-            override fun onBillingServiceDisconnected() {
-                isBillingConnected = false
-                Log.w("Billing", "[BILLING] Connection disconnected")
-            }
-        })
-    }
-
-    private fun queryProducts() {
-        val expectedIds = listOf(PRODUCT_SUPPORTER, PRODUCT_SPONSOR, PRODUCT_PATRON)
-        Log.i("Billing", "[BILLING] Querying products\nType: INAPP\nProducts: ${expectedIds.joinToString(", ")}")
-        val productList = expectedIds.map { id ->
-            QueryProductDetailsParams.Product.newBuilder()
-                .setProductId(id)
-                .setProductType(BillingClient.ProductType.INAPP)
-                .build()
-        }
-
-        val params = QueryProductDetailsParams.newBuilder()
-            .setProductList(productList)
-            .build()
-
-        billingClient.queryProductDetailsAsync(params) { billingResult, productDetailsList ->
-            val responseCode = billingResult.responseCode
-            val debugMsg = billingResult.debugMessage
-            Log.i("Billing", "[BILLING] queryProductDetailsAsync result\nResponseCode: $responseCode\nDebugMessage: $debugMsg\nReturnedCount: ${productDetailsList.size}")
-
-            if (responseCode == BillingClient.BillingResponseCode.OK) {
-                productDetailsMap.clear()
-                val returnedIds = mutableSetOf<String>()
-                for (details in productDetailsList) {
-                    productDetailsMap[details.productId] = details
-                    returnedIds.add(details.productId)
-                    val price = details.oneTimePurchaseOfferDetails?.formattedPrice
-                    val hasOffer = details.oneTimePurchaseOfferDetails != null
-                    Log.i("Billing", "[BILLING] Product available\nID: ${details.productId}\nType: INAPP\nHasEligibleOffer: $hasOffer\nFormattedPrice: $price")
-                }
-                for (id in expectedIds) {
-                    if (!returnedIds.contains(id)) {
-                        Log.w("Billing", "[BILLING] Product unavailable in Play Store catalog\nID: $id")
-                    }
-                }
-            } else {
-                val errorMsg = getBillingErrorMessage(responseCode, debugMsg)
-                Log.w("Billing", "[BILLING] Product query failed\nResponseCode: $responseCode ($errorMsg)")
-                for (id in expectedIds) {
-                    Log.w("Billing", "[BILLING] Product unavailable\nID: $id")
-                }
-            }
-        }
-    }
-
-    private fun handlePurchase(purchase: Purchase) {
-        when (purchase.purchaseState) {
-            Purchase.PurchaseState.PURCHASED -> {
-                Log.i("Billing", "[BILLING] Purchase state: PURCHASED\nProducts: ${purchase.products}")
-                val consumeParams = ConsumeParams.newBuilder()
-                    .setPurchaseToken(purchase.purchaseToken)
-                    .build()
-
-                billingClient.consumeAsync(consumeParams) { result, _ ->
-                    Log.i("Billing", "[BILLING] Consumption result\nResponseCode: ${result.responseCode}")
-                    if (result.responseCode == BillingClient.BillingResponseCode.OK) {
-                        Log.i("Billing", "Purchase successfully consumed & acknowledged!")
-                    } else if (!purchase.isAcknowledged) {
-                        val ackParams = AcknowledgePurchaseParams.newBuilder()
-                            .setPurchaseToken(purchase.purchaseToken)
-                            .build()
-                        billingClient.acknowledgePurchase(ackParams) { ackResult ->
-                            Log.i("Billing", "[BILLING] Acknowledgement result\nResponseCode: ${ackResult.responseCode}")
-                        }
-                    }
-                    runOnUiThread {
-                        showSupportSuccessDialog()
-                    }
-                }
-            }
-            Purchase.PurchaseState.PENDING -> {
-                Log.i("Billing", "[BILLING] Purchase state: PENDING")
-                Toast.makeText(this, "Support purchase pending confirmation.", Toast.LENGTH_SHORT).show()
-            }
-            Purchase.PurchaseState.UNSPECIFIED_STATE -> {
-                Log.w("Billing", "[BILLING] Purchase state: UNSPECIFIED")
-            }
-        }
-    }
-
-    private fun queryAndConsumeExistingPurchases() {
-        if (!isBillingConnected) return
-        billingClient.queryPurchasesAsync(
-            QueryPurchasesParams.newBuilder().setProductType(BillingClient.ProductType.INAPP).build()
-        ) { billingResult, purchases ->
-            if (billingResult.responseCode == BillingClient.BillingResponseCode.OK) {
-                for (purchase in purchases) {
-                    if (purchase.purchaseState == Purchase.PurchaseState.PURCHASED) {
-                        val consumeParams = ConsumeParams.newBuilder()
-                            .setPurchaseToken(purchase.purchaseToken)
-                            .build()
-                        billingClient.consumeAsync(consumeParams) { _, _ -> }
-                    }
-                }
-            }
-        }
-    }
-
-    private fun showSupportSuccessDialog() {
-        val dialog = BottomSheetDialog(this, R.style.LanvanBottomSheetDialog)
-        val view = layoutInflater.inflate(R.layout.sheet_feedback_confirm, null)
-        dialog.setContentView(view)
-
-        val txtTitle = view.findViewById<TextView>(R.id.txt_feedback_confirm_title)
-        val txtMsg = view.findViewById<TextView>(R.id.txt_feedback_confirm_msg)
-        val btnClose = view.findViewById<ImageButton>(R.id.btn_close_feedback_confirm)
-        val btnAction = view.findViewById<Button>(R.id.btn_confirm_close_action)
-
-        txtTitle.text = "Thank you for supporting Lanvan"
-        txtMsg.text = "Your optional support helps keep Lanvan free and independent for everyone."
-        btnAction.text = "Done"
-
-        btnClose.setOnClickListener { dialog.dismiss() }
-        btnAction.setOnClickListener { dialog.dismiss() }
-
-        dialog.show()
     }
 
     private fun openSupportLanvanSheet() {
-        // Trigger a fresh query to ensure latest catalog prices from Google Play
-        if (isBillingConnected) {
-            queryProducts()
-        }
-
         val dialog = BottomSheetDialog(this, R.style.LanvanBottomSheetDialog)
         val view = layoutInflater.inflate(R.layout.sheet_support_lanvan, null)
         dialog.setContentView(view)
 
         val btnClose = view.findViewById<ImageButton>(R.id.btn_close_support)
-        val tierCardSupporter = view.findViewById<LinearLayout>(R.id.tier_card_49)
-        val txtValSupporter = view.findViewById<TextView>(R.id.txt_tier_val_49)
-        val txtNameSupporter = view.findViewById<TextView>(R.id.txt_tier_name_49)
-
-        val tierCardSponsor = view.findViewById<LinearLayout>(R.id.tier_card_159)
-        val txtValSponsor = view.findViewById<TextView>(R.id.txt_tier_val_159)
-        val txtNameSponsor = view.findViewById<TextView>(R.id.txt_tier_name_159)
-
-        val tierCardPatron = view.findViewById<LinearLayout>(R.id.tier_card_399)
-        val txtValPatron = view.findViewById<TextView>(R.id.txt_tier_val_399)
-        val txtNamePatron = view.findViewById<TextView>(R.id.txt_tier_name_399)
-
         val btnConfirm = view.findViewById<Button>(R.id.btn_confirm_support)
 
-        // Helper to update tier UI from dynamically fetched Google Play prices
-        fun updateTierDisplay(productId: String, txtVal: TextView, txtName: TextView, tierName: String) {
-            val details = productDetailsMap[productId]
-            val price = details?.oneTimePurchaseOfferDetails?.formattedPrice
-            if (price != null) {
-                txtVal.text = price
-                txtName.text = tierName
-            } else if (!isBillingConnected) {
-                txtVal.text = "--"
-                txtName.text = "$tierName (Offline)"
-            } else {
-                txtVal.text = "--"
-                txtName.text = "$tierName (Unavailable)"
-            }
+        btnConfirm.setOnClickListener {
+            dialog.dismiss()
+            openGitHubRepository()
         }
-
-        updateTierDisplay(PRODUCT_SUPPORTER, txtValSupporter, txtNameSupporter, "Supporter")
-        updateTierDisplay(PRODUCT_SPONSOR, txtValSponsor, txtNameSponsor, "Sponsor")
-        updateTierDisplay(PRODUCT_PATRON, txtValPatron, txtNamePatron, "Patron")
-
-        // Track selected tier by Product ID (default: Sponsor)
-        var selectedProductId = PRODUCT_SPONSOR
-
-        val selectTier = { targetId: String ->
-            selectedProductId = targetId
-            val activeColor = ContextCompat.getColor(this, R.color.primary_accent_blue)
-            val primaryTextColor = ContextCompat.getColor(this, R.color.text_primary)
-            val mutedColor = ContextCompat.getColor(this, R.color.text_muted)
-
-            val isSupporter = (targetId == PRODUCT_SUPPORTER)
-            tierCardSupporter.setBackgroundResource(if (isSupporter) R.drawable.bg_card_active else R.drawable.bg_card_sub)
-            txtValSupporter.setTextColor(if (isSupporter) activeColor else primaryTextColor)
-            txtNameSupporter.setTextColor(if (isSupporter) activeColor else mutedColor)
-
-            val isSponsor = (targetId == PRODUCT_SPONSOR)
-            tierCardSponsor.setBackgroundResource(if (isSponsor) R.drawable.bg_card_active else R.drawable.bg_card_sub)
-            txtValSponsor.setTextColor(if (isSponsor) activeColor else primaryTextColor)
-            txtNameSponsor.setTextColor(if (isSponsor) activeColor else mutedColor)
-
-            val isPatron = (targetId == PRODUCT_PATRON)
-            tierCardPatron.setBackgroundResource(if (isPatron) R.drawable.bg_card_active else R.drawable.bg_card_sub)
-            txtValPatron.setTextColor(if (isPatron) activeColor else primaryTextColor)
-            txtNamePatron.setTextColor(if (isPatron) activeColor else mutedColor)
-        }
-        selectTier(PRODUCT_SPONSOR)
-
-        tierCardSupporter.setOnClickListener { selectTier(PRODUCT_SUPPORTER) }
-        tierCardSponsor.setOnClickListener { selectTier(PRODUCT_SPONSOR) }
-        tierCardPatron.setOnClickListener { selectTier(PRODUCT_PATRON) }
 
         btnClose.setOnClickListener { dialog.dismiss() }
-
-        btnConfirm.setOnClickListener {
-            Log.i("Billing", "[BILLING] Launching purchase for tier\nProduct: $selectedProductId")
-
-            val productDetails = productDetailsMap[selectedProductId]
-            if (productDetails != null && isBillingConnected) {
-                val offerDetails = productDetails.oneTimePurchaseOfferDetails
-                Log.i("Billing", "[BILLING] ProductDetails found\nID: ${productDetails.productId}\nFormattedPrice: ${offerDetails?.formattedPrice}")
-
-                val productDetailsParamsList = listOf(
-                    BillingFlowParams.ProductDetailsParams.newBuilder()
-                        .setProductDetails(productDetails)
-                        .build()
-                )
-                val billingFlowParams = BillingFlowParams.newBuilder()
-                    .setProductDetailsParamsList(productDetailsParamsList)
-                    .build()
-
-                val result = billingClient.launchBillingFlow(this, billingFlowParams)
-                Log.i("Billing", "[BILLING] launchBillingFlow returned\nResponseCode: ${result.responseCode}\nDebugMessage: ${result.debugMessage}")
-                if (result.responseCode == BillingClient.BillingResponseCode.OK) {
-                    dialog.dismiss()
-                } else {
-                    val errorMsg = getBillingErrorMessage(result.responseCode, result.debugMessage)
-                    Toast.makeText(this, "Could not launch purchase: $errorMsg", Toast.LENGTH_LONG).show()
-                }
-            } else if (!isBillingConnected) {
-                Log.w("Billing", "[BILLING] Cannot launch purchase: BillingClient disconnected")
-                Toast.makeText(this, "Google Play Billing is not connected. Please check network connection.", Toast.LENGTH_SHORT).show()
-            } else {
-                Log.w("Billing", "[BILLING] Product unavailable for purchase: $selectedProductId in productDetailsMap")
-                Toast.makeText(this, "This support tier is currently unavailable in Google Play. Please try again later.", Toast.LENGTH_SHORT).show()
-            }
-        }
 
         dialog.show()
     }

@@ -155,6 +155,7 @@ class ServerService : Service() {
         }
         isStarting = true
         isStopping = false
+        wasErrorReported = false
 
         // Acquire WakeLocks to keep CPU and WiFi active
         acquireLocks()
@@ -259,12 +260,15 @@ class ServerService : Service() {
                     val rawErr = "Kotlin Exception: " + e.message + "\n" + sw.toString()
                     lastErrorLog = sanitizeLogContent(rawErr)
                     e.printStackTrace()
+                    wasErrorReported = true
                     sendServerStatus(STATUS_ERROR)
                 }
             } finally {
                 isStarting = false
                 isStopping = false
-                sendServerStatus(STATUS_STOPPED)
+                if (!wasErrorReported) {
+                    sendServerStatus(STATUS_STOPPED)
+                }
                 if (serverThread == Thread.currentThread()) {
                     releaseLocks()
                     stopSelf()

@@ -141,6 +141,14 @@ def run_fastapi_server(port="5000", use_https="false", files_dir=None, is_debug=
 
     if files_dir:
         log_path = os.path.join(files_dir, "lanvan_app.log")
+        try:
+            if os.path.isfile(log_path) and os.path.getsize(log_path) > 5 * 1024 * 1024:
+                old_log = log_path + ".old"
+                if os.path.exists(old_log):
+                    os.remove(old_log)
+                os.replace(log_path, old_log)
+        except Exception:
+            pass
         
         # Redirect stdout and stderr to the single persistent log file if not already wrapped
         if not isinstance(sys.stdout, LogWriter):
@@ -163,20 +171,52 @@ def run_fastapi_server(port="5000", use_https="false", files_dir=None, is_debug=
         print(f"==========================================\n")
 
         
-        # Clean up stale .tmp files and orphaned chunks from cancelled uploads
+        # Clean up stale .tmp files and orphaned chunks while preserving recent resumable uploads
         try:
+            import json as _json
+            protected_tmps = set()
+            protected_prefixes = set()
+            temp_chunks_dir = os.path.join(files_dir, "data/temp_chunks")
+            now_ts = time.time()
+            if os.path.isdir(temp_chunks_dir):
+                for mf in os.listdir(temp_chunks_dir):
+                    if mf.endswith(".manifest.json"):
+                        mfp = os.path.join(temp_chunks_dir, mf)
+                        try:
+                            with open(mfp, "r", encoding="utf-8") as mfh:
+                                mdata = _json.load(mfh)
+                            if now_ts - float(mdata.get("updated_at", 0)) < 86400:
+                                if mdata.get("temp_path"):
+                                    protected_tmps.add(os.path.abspath(mdata["temp_path"]))
+                                protected_prefixes.add(mf[:-len(".manifest.json")])
+                            else:
+                                os.remove(mfp)
+                        except Exception:
+                            pass
+
             cleanup_count = 0
             cleanup_bytes = 0
-            for cleanup_dir in ["data/uploads", "data/temp_chunks"]:
-                cleanup_path = os.path.join(files_dir, cleanup_dir)
-                if os.path.isdir(cleanup_path):
-                    for f in os.listdir(cleanup_path):
-                        fp = os.path.join(cleanup_path, f)
-                        if os.path.isfile(fp) and (f.endswith('.tmp') or '.part' in f):
-                            size = os.path.getsize(fp)
+            uploads_dir = os.path.join(files_dir, "data/uploads")
+            if os.path.isdir(uploads_dir):
+                for root, _, files in os.walk(uploads_dir):
+                    for f in files:
+                        if f.endswith(".tmp"):
+                            fp = os.path.join(root, f)
+                            if os.path.abspath(fp) not in protected_tmps:
+                                cleanup_bytes += os.path.getsize(fp)
+                                os.remove(fp)
+                                cleanup_count += 1
+
+            if os.path.isdir(temp_chunks_dir):
+                for f in os.listdir(temp_chunks_dir):
+                    fp = os.path.join(temp_chunks_dir, f)
+                    if os.path.isfile(fp) and ".part" in f:
+                        prefix = f.rsplit(".part", 1)[0]
+                        if prefix not in protected_prefixes:
+                            cleanup_bytes += os.path.getsize(fp)
                             os.remove(fp)
                             cleanup_count += 1
-                            cleanup_bytes += size
+
             if cleanup_count > 0:
                 print(f"[CLEAN] Removed {cleanup_count} stale temp files ({cleanup_bytes / (1024*1024):.1f} MB)")
         except Exception as e:

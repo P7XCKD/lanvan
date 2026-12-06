@@ -509,7 +509,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Help keep Lanvan free and independent."
+                    android:text="Every star represents trust and appreciation for Lanvan."
                     android:textColor="@color/text_muted"
                     android:textSize="12sp"
                     android:layout_marginBottom="16dp" />
@@ -519,7 +519,7 @@
                     style="@style/Widget.MaterialComponents.Button.OutlinedButton"
                     android:layout_width="match_parent"
                     android:layout_height="48dp"
-                    android:text="Support Lanvan"
+                    android:text="Star on GitHub"
                     android:textAllCaps="false"
                     android:textColor="@color/text_primary"
                     android:textSize="14sp"
