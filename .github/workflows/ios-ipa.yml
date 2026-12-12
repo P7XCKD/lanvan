@@ -1,0 +1,74 @@
+name: Build iOS Unsigned IPA (LiveContainer)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - ios/build
+      - main
+    paths:
+      - "ios/**"
+      - ".github/workflows/ios-ipa.yml"
+
+jobs:
+  build-unsigned-ipa:
+    name: Build Unsigned IPA & Run Swift Tests
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select latest Xcode
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)/Contents/Developer"
+          xcodebuild -version
+          swift --version
+
+      - name: Run Swift Package tests (Stages 1-4)
+        working-directory: ios
+        continue-on-error: true
+        run: swift test
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build unsigned Release .app for iOS
+        run: |
+          xcodebuild \
+            -project ios/Lanvan.xcodeproj \
+            -scheme Lanvan \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -configuration Release \
+            -derivedDataPath ios/build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package Payload into Lanvan-unsigned.ipa
+        run: |
+          APP_PATH="ios/build/Build/Products/Release-iphoneos/Lanvan.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "Lanvan.app not found at $APP_PATH"
+            exit 1
+          fi
+          rm -rf ipa_staging
+          mkdir -p ipa_staging/Payload
+          cp -R "$APP_PATH" ipa_staging/Payload/
+          cd ipa_staging
+          zip -qry ../Lanvan-unsigned.ipa Payload
+          cd ..
+          ls -lh Lanvan-unsigned.ipa
+
+      - name: Upload Lanvan-unsigned.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lanvan-unsigned-ipa
+          path: Lanvan-unsigned.ipa
+          retention-days: 30
