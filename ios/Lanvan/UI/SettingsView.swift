@@ -242,7 +242,6 @@ private struct SendFeedbackView: View {
     @State private var includeDiagnostics = true
     @State private var mailPayload: PreparedFeedbackPayload?
     @State private var sharePayload: PreparedFeedbackPayload?
-    @State private var copiedNotice = false
 
     var body: some View {
         ZStack {
@@ -309,22 +308,6 @@ private struct SendFeedbackView: View {
                         .frame(height: 48)
                         .background(SettingsTheme.primaryBlue)
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                }
-
-                Button {
-                    let payload = buildPayload()
-                    UIPasteboard.general.string = payload.body
-                    copiedNotice = true
-                } label: {
-                    Text(copiedNotice ? "Copied Feedback & Diagnostics" : "Copy Feedback & Diagnostics")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(SettingsTheme.textPrimary)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 44)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .stroke(SettingsTheme.borderSubtle, lineWidth: 1)
-                        )
                 }
 
                 Spacer()

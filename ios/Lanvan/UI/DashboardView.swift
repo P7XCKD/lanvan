@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import PhotosUI
 import UniformTypeIdentifiers
 #if canImport(LanvanServerCore)
@@ -110,12 +111,10 @@ struct DashboardView: View {
             )
             .preferredColorScheme(.dark)
         }
-        .fileImporter(
-            isPresented: $showFileImporter,
-            allowedContentTypes: [.item],
-            allowsMultipleSelection: true
-        ) { result in
-            handleImportedDocuments(result)
+        .sheet(isPresented: $showFileImporter) {
+            DocumentPickerRepresentable { urls in
+                handlePickedDocumentCopies(urls)
+            }
         }
         .onChange(of: selectedPhotoItems) { newItems in
             guard !newItems.isEmpty else { return }
@@ -613,80 +612,53 @@ struct DashboardView: View {
         }
     }
 
-    private func handleImportedDocuments(_ result: Result<[URL], Error>) {
-        switch result {
-        case .failure(let error):
-            importStatusMessage = "File import failed: \(error.localizedDescription)"
-        case .success(let urls):
-            guard !urls.isEmpty else { return }
-            try? server.storagePaths.ensureDirectoriesExist()
+    private func handlePickedDocumentCopies(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        try? server.storagePaths.ensureDirectoriesExist()
 
-            // Coordinate & copy synchronously while security-scoped access is valid
-            var stagedFiles: [(name: String, tempURL: URL)] = []
+        Task.detached(priority: .userInitiated) {
+            var addedNames: [String] = []
             var lastErr: String?
-            for url in urls {
-                let accessed = url.startAccessingSecurityScopedResource()
-                defer {
-                    if accessed { url.stopAccessingSecurityScopedResource() }
-                }
 
+            for url in urls {
                 let safeName = FileService.sanitizeFilename(url.lastPathComponent)
                 let finalName = safeName.isEmpty ? "imported_\(Int(Date().timeIntervalSince1970))" : safeName
                 let staging = server.storagePaths.tempChunksDir.appendingPathComponent("imp_\(UUID().uuidString)_\(finalName)")
-
-                var coordError: NSError?
-                var copySuccess = false
-                NSFileCoordinator().coordinate(readingItemAt: url, options: .withoutChanges, error: &coordError) { coordinatedURL in
-                    do {
-                        if FileManager.default.fileExists(atPath: staging.path) {
-                            try FileManager.default.removeItem(at: staging)
-                        }
-                        try FileManager.default.copyItem(at: coordinatedURL, to: staging)
-                        copySuccess = true
-                    } catch {
-                        lastErr = error.localizedDescription
+                do {
+                    if FileManager.default.fileExists(atPath: staging.path) {
+                        try FileManager.default.removeItem(at: staging)
                     }
-                }
-                if !copySuccess, let coordError {
-                    lastErr = coordError.localizedDescription
-                }
-                if copySuccess {
-                    stagedFiles.append((name: finalName, tempURL: staging))
-                } else {
+                    try FileManager.default.copyItem(at: url, to: staging)
+                    let (ok, _) = server.versionStore.createVersionTransaction(
+                        targetDir: "",
+                        filename: finalName,
+                        incomingFileURL: staging,
+                        uploadedBy: "ios_picker",
+                        changeType: "uploaded",
+                        mimeType: Router.mimeType(for: URL(fileURLWithPath: finalName).pathExtension)
+                    )
+                    if ok {
+                        addedNames.append(finalName)
+                    } else {
+                        try? FileManager.default.removeItem(at: staging)
+                    }
+                } catch {
+                    lastErr = error.localizedDescription
                     try? FileManager.default.removeItem(at: staging)
                 }
             }
 
-            guard !stagedFiles.isEmpty else {
-                importStatusMessage = lastErr.map { "Could not read file: \($0)" } ?? "No files imported."
-                return
+            if !addedNames.isEmpty {
+                server.webSocketHub.notifyFileListUpdated(files: addedNames)
+                server.webSocketHub.broadcastFileEvent(action: "upload", targetDir: "", path: addedNames.joined(separator: ", "))
             }
-
-            Task.detached(priority: .userInitiated) {
-                var addedNames: [String] = []
-                for item in stagedFiles {
-                    let (ok, _) = server.versionStore.createVersionTransaction(
-                        targetDir: "",
-                        filename: item.name,
-                        incomingFileURL: item.tempURL,
-                        uploadedBy: "ios_picker",
-                        changeType: "uploaded",
-                        mimeType: Router.mimeType(for: URL(fileURLWithPath: item.name).pathExtension)
-                    )
-                    if ok {
-                        addedNames.append(item.name)
-                    } else {
-                        try? FileManager.default.removeItem(at: item.tempURL)
-                    }
-                }
+            await MainActor.run {
                 if !addedNames.isEmpty {
-                    server.webSocketHub.notifyFileListUpdated(files: addedNames)
-                    server.webSocketHub.broadcastFileEvent(action: "upload", targetDir: "", path: addedNames.joined(separator: ", "))
+                    importStatusMessage = "Added \(addedNames.count) file(s) to Lanvan."
+                } else {
+                    importStatusMessage = lastErr.map { "Could not import file: \($0)" } ?? "No files imported."
                 }
-                await MainActor.run {
-                    importStatusMessage = addedNames.isEmpty ? "No files imported." : "Added \(addedNames.count) file(s) to Lanvan."
-                    refreshStorageUsage()
-                }
+                refreshStorageUsage()
             }
         }
     }
@@ -728,6 +700,32 @@ struct DashboardView: View {
                 importStatusMessage = addedNames.isEmpty ? "No photos imported." : "Added \(addedNames.count) photo(s)/video(s) to Lanvan."
                 refreshStorageUsage()
             }
+        }
+    }
+}
+
+private struct DocumentPickerRepresentable: UIViewControllerRepresentable {
+    let onPick: ([URL]) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+        picker.allowsMultipleSelection = true
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: ([URL]) -> Void
+        init(onPick: @escaping ([URL]) -> Void) { self.onPick = onPick }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            onPick(urls)
         }
     }
 }
