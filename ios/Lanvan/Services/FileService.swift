@@ -346,7 +346,6 @@ public final class FileService: @unchecked Sendable {
             return FileOperationResult(statusCode: 404, payload: ["status": "error", "msg": "Source file or directory not found"])
         }
 
-        try? fm.createDirectory(at: destDir, withIntermediateDirectories: true)
         let dstURL = destDir.appendingPathComponent(safeName)
 
         if isSrcDir.boolValue {
@@ -361,6 +360,8 @@ public final class FileService: @unchecked Sendable {
         if fm.fileExists(atPath: dstURL.path) {
             return FileOperationResult(statusCode: 409, payload: ["status": "error", "msg": "'\(safeName)' already exists in destination"])
         }
+
+        try? fm.createDirectory(at: destDir, withIntermediateDirectories: true)
 
         do {
             try fm.moveItem(at: srcURL, to: dstURL)
@@ -389,6 +390,9 @@ public final class FileService: @unchecked Sendable {
     }
 
     public func deleteFile(filename: String, parentPath: String?) -> FileOperationResult {
+        if filename.contains("..") || filename.contains("/") || filename.contains("\\") {
+            return FileOperationResult(statusCode: 400, payload: ["status": "error", "msg": "Invalid filename"])
+        }
         let safeName = Self.sanitizeFilename(filename)
         guard !safeName.isEmpty else {
             return FileOperationResult(statusCode: 400, payload: ["status": "error", "msg": "Invalid filename"])

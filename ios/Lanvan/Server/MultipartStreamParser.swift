@@ -160,23 +160,25 @@ public final class MultipartStreamParser {
             return false
         }
 
-        let afterBoundary = range.upperBound
+        let lowerOffset = buffer.distance(from: buffer.startIndex, to: range.lowerBound)
+        let upperOffset = buffer.distance(from: buffer.startIndex, to: range.upperBound)
         // Need 2 more bytes to check "--" (empty) or "\r\n"
-        guard buffer.count >= afterBoundary + 2 else { return false }
+        guard buffer.count >= upperOffset + 2 else { return false }
 
-        let suffix = buffer[afterBoundary..<(afterBoundary + 2)]
+        let markerEnd = buffer.index(range.upperBound, offsetBy: 2)
+        let suffix = Data(buffer[range.upperBound..<markerEnd])
         if suffix == Data("--".utf8) {
             state = .finished
             buffer.removeAll(keepingCapacity: false)
             return false
         }
         if suffix == Data("\r\n".utf8) {
-            buffer.removeFirst(afterBoundary + 2)
+            buffer.removeFirst(upperOffset + 2)
             state = .partHeaders
             return true
         }
         // False boundary match inside preamble: advance past initial '-' and keep scanning
-        buffer.removeFirst(range.lowerBound + 1)
+        buffer.removeFirst(lowerOffset + 1)
         return true
     }
 
@@ -189,11 +191,12 @@ public final class MultipartStreamParser {
             return false
         }
 
-        let headerData = buffer[..<sepRange.lowerBound]
+        let headerData = Data(buffer[buffer.startIndex..<sepRange.lowerBound])
         guard let headerStr = String(data: headerData, encoding: .utf8) else {
             throw ParserError.malformedHeaders
         }
-        buffer.removeFirst(sepRange.upperBound)
+        let upperOffset = buffer.distance(from: buffer.startIndex, to: sepRange.upperBound)
+        buffer.removeFirst(upperOffset)
 
         let (fieldName, filename) = Self.parseContentDisposition(headerStr)
         guard let fieldName, !fieldName.isEmpty else {
@@ -222,38 +225,40 @@ public final class MultipartStreamParser {
 
     private func processPartBody() throws -> Bool {
         if let delimRange = buffer.range(of: delimiterBytes) {
-            let afterDelim = delimRange.upperBound
+            let lowerOffset = buffer.distance(from: buffer.startIndex, to: delimRange.lowerBound)
+            let upperOffset = buffer.distance(from: buffer.startIndex, to: delimRange.upperBound)
             // Need 2 bytes after delimiter to distinguish "\r\n" (next part) vs "--" (final boundary)
-            guard buffer.count >= afterDelim + 2 else {
+            guard buffer.count >= upperOffset + 2 else {
                 // Flush everything safely before delimRange
-                if delimRange.lowerBound > 0 {
-                    let safeChunk = Data(buffer[..<delimRange.lowerBound])
+                if lowerOffset > 0 {
+                    let safeChunk = Data(buffer.prefix(lowerOffset))
                     try appendToCurrentPart(safeChunk)
-                    buffer.removeFirst(delimRange.lowerBound)
+                    buffer.removeFirst(lowerOffset)
                 }
                 return false
             }
 
-            let marker = buffer[afterDelim..<(afterDelim + 2)]
+            let markerEnd = buffer.index(delimRange.upperBound, offsetBy: 2)
+            let marker = Data(buffer[delimRange.upperBound..<markerEnd])
             if marker == Data("--".utf8) {
-                let partTail = Data(buffer[..<delimRange.lowerBound])
+                let partTail = Data(buffer.prefix(lowerOffset))
                 try appendToCurrentPart(partTail)
                 try finalizeCurrentPart()
                 buffer.removeAll(keepingCapacity: false)
                 state = .finished
                 return false
             } else if marker == Data("\r\n".utf8) {
-                let partTail = Data(buffer[..<delimRange.lowerBound])
+                let partTail = Data(buffer.prefix(lowerOffset))
                 try appendToCurrentPart(partTail)
                 try finalizeCurrentPart()
-                buffer.removeFirst(afterDelim + 2)
+                buffer.removeFirst(upperOffset + 2)
                 state = .partHeaders
                 return true
             } else {
                 // Boundary-like byte sequence inside file/field payload (not followed by \r\n or --).
                 // Flush up through the leading byte so scanning resumes after it without corrupting data.
-                let safeLen = delimRange.lowerBound + 1
-                let safeBytes = Data(buffer[..<safeLen])
+                let safeLen = lowerOffset + 1
+                let safeBytes = Data(buffer.prefix(safeLen))
                 try appendToCurrentPart(safeBytes)
                 buffer.removeFirst(safeLen)
                 return true
@@ -264,7 +269,7 @@ public final class MultipartStreamParser {
         let keepTail = delimiterBytes.count + 2
         if buffer.count > keepTail {
             let flushLen = buffer.count - keepTail
-            let toFlush = Data(buffer[..<flushLen])
+            let toFlush = Data(buffer.prefix(flushLen))
             try appendToCurrentPart(toFlush)
             buffer.removeFirst(flushLen)
         }
