@@ -71,6 +71,7 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
 
     public func start(port: Int = 5000, enableBonjour: Bool = true) async throws {
         try storagePaths.ensureDirectoriesExist()
+        _ = networkMonitor.refreshNow()
         ioQueue.async { [versionStore] in
             versionStore.autoMigrateExistingFiles()
         }

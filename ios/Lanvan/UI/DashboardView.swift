@@ -5,6 +5,24 @@ import UniformTypeIdentifiers
 import LanvanServerCore
 #endif
 
+private enum LanvanTheme {
+    static let bgSurface = Color(red: 0x12 / 255, green: 0x13 / 255, blue: 0x16 / 255)
+    static let cardSurface = Color(red: 0x1b / 255, green: 0x1c / 255, blue: 0x1f / 255)
+    static let cardSurfaceSub = Color(red: 0x24 / 255, green: 0x25 / 255, blue: 0x28 / 255)
+    static let headerSurface = Color(red: 0x16 / 255, green: 0x17 / 255, blue: 0x1a / 255)
+    static let primaryBlue = Color(red: 0x8a / 255, green: 0xb4 / 255, blue: 0xf8 / 255)
+    static let primaryBlueTint = Color(red: 0x8a / 255, green: 0xb4 / 255, blue: 0xf8 / 255).opacity(0.14)
+    static let textPrimary = Color.white
+    static let textSecondary = Color(red: 0xe8 / 255, green: 0xea / 255, blue: 0xed / 255)
+    static let textMuted = Color(red: 0x9a / 255, green: 0xa0 / 255, blue: 0xa6 / 255)
+    static let borderSubtle = Color(red: 0x2b / 255, green: 0x2c / 255, blue: 0x30 / 255)
+    static let borderOutline = Color(red: 0x3c / 255, green: 0x40 / 255, blue: 0x43 / 255)
+    static let warningAmber = Color(red: 0xf9 / 255, green: 0xab / 255, blue: 0x00 / 255)
+    static let warningAmberTint = Color(red: 0xf9 / 255, green: 0xab / 255, blue: 0x00 / 255).opacity(0.12)
+    static let dangerRed = Color(red: 0x8c / 255, green: 0x1d / 255, blue: 0x18 / 255)
+    static let dangerRedText = Color(red: 0xf2 / 255, green: 0xb8 / 255, blue: 0xb5 / 255)
+}
+
 struct DashboardView: View {
     @ObservedObject var server: LanvanHTTPServer
     @ObservedObject var networkMonitor: NetworkMonitor
@@ -20,6 +38,7 @@ struct DashboardView: View {
     @State private var storageBytes: Int64 = 0
     @State private var alertMessage: String?
     @State private var importStatusMessage: String?
+    @State private var copiedAddress = false
 
     private var isRunning: Bool { server.lifecycleState == .running }
     private var isBusy: Bool { server.lifecycleState == .starting || server.lifecycleState == .stopping }
@@ -30,174 +49,378 @@ struct DashboardView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        VStack(spacing: 0) {
+            headerBar
+
             ScrollView {
                 VStack(spacing: 16) {
-                    statusCard
-                    if isRunning {
-                        connectionCard
+                    if !isRunning && !networkMonitor.state.available {
+                        stoppedNetworkWarningCard
                     }
+
+                    if isRunning {
+                        if networkMonitor.state.available {
+                            runningConnectedCard
+                        } else {
+                            runningDegradedCard
+                        }
+                    } else {
+                        stoppedServerCard
+                    }
+
                     quickImportCard
                     storageCard
-                    backgroundNoticeCard
+                    supportCard
                 }
-                .padding()
+                .padding(20)
             }
-            .navigationTitle("Lanvan")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showSettings = true
-                    } label: {
-                        Image(systemName: "gearshape")
-                    }
-                }
+        }
+        .background(LanvanTheme.bgSurface.ignoresSafeArea())
+        .preferredColorScheme(.dark)
+        .sheet(isPresented: $showSettings) {
+            SettingsView(
+                portText: $portText,
+                autoClearOnStop: $autoClearOnStop,
+                isServerRunning: isRunning || isBusy,
+                onClearStorage: clearStorage
+            )
+            .preferredColorScheme(.dark)
+        }
+        .sheet(isPresented: $showWebPortal) {
+            if let localURL = URL(string: "http://127.0.0.1:\(server.boundPort)/") {
+                OptionalWebPortalView(url: localURL)
+                    .preferredColorScheme(.dark)
             }
-            .sheet(isPresented: $showSettings) {
-                SettingsView(
-                    portText: $portText,
-                    autoClearOnStop: $autoClearOnStop,
-                    isServerRunning: isRunning || isBusy,
-                    onClearStorage: clearStorage
-                )
-            }
-            .sheet(isPresented: $showWebPortal) {
-                if let localURL = URL(string: "http://127.0.0.1:\(server.boundPort)/") {
-                    OptionalWebPortalView(url: localURL)
-                }
-            }
-            .sheet(isPresented: $showStorageManager) {
-                StorageManagementView(server: server, onRefresh: refreshStorageUsage)
-            }
-            .fileImporter(
-                isPresented: $showFileImporter,
-                allowedContentTypes: [.item],
-                allowsMultipleSelection: true
-            ) { result in
-                handleImportedDocuments(result)
-            }
-            .onChange(of: selectedPhotoItems) { newItems in
-                guard !newItems.isEmpty else { return }
-                handleSelectedPhotos(newItems)
-            }
-            .alert("Server Notice", isPresented: Binding(
-                get: { alertMessage != nil },
-                set: { if !$0 { alertMessage = nil } }
-            )) {
-                Button("OK", role: .cancel) {}
-            } message: {
-                Text(alertMessage ?? "")
-            }
-            .onAppear {
-                refreshStorageUsage()
-            }
+        }
+        .sheet(isPresented: $showStorageManager) {
+            StorageManagementView(server: server, onRefresh: refreshStorageUsage)
+                .preferredColorScheme(.dark)
+        }
+        .fileImporter(
+            isPresented: $showFileImporter,
+            allowedContentTypes: [.item],
+            allowsMultipleSelection: true
+        ) { result in
+            handleImportedDocuments(result)
+        }
+        .onChange(of: selectedPhotoItems) { newItems in
+            guard !newItems.isEmpty else { return }
+            handleSelectedPhotos(newItems)
+        }
+        .alert("Server Notice", isPresented: Binding(
+            get: { alertMessage != nil },
+            set: { if !$0 { alertMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(alertMessage ?? "")
+        }
+        .onAppear {
+            _ = networkMonitor.refreshNow()
+            refreshStorageUsage()
         }
     }
 
-    private var statusCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Circle()
-                    .fill(statusColor)
-                    .frame(width: 10, height: 10)
-                Text(server.lifecycleState.rawValue)
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(statusColor)
-                Spacer()
-                Text(networkMonitor.state.available ? (networkMonitor.state.transport) : "OFFLINE")
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.secondary.opacity(0.15))
-                    .clipShape(Capsule())
-            }
+    // MARK: - Header Bar (Matches Android header_bar)
 
-            if !networkMonitor.state.available {
-                Text("Connect to Wi-Fi or enable Personal Hotspot so nearby devices can reach this iPhone.")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
+    private var headerBar: some View {
+        HStack(spacing: 12) {
+            Text("Lanvan")
+                .font(.system(size: 20, weight: .bold))
+                .foregroundStyle(LanvanTheme.textPrimary)
+
+            Spacer()
+
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(statusDotColor)
+                    .frame(width: 8, height: 8)
+                Text(headerStatusLabel)
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(isRunning ? LanvanTheme.primaryBlue : LanvanTheme.textMuted)
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(isRunning ? LanvanTheme.primaryBlueTint : LanvanTheme.cardSurfaceSub)
+            .clipShape(Capsule())
+            .overlay(
+                Capsule().stroke(isRunning ? LanvanTheme.primaryBlue.opacity(0.35) : LanvanTheme.borderSubtle, lineWidth: 1)
+            )
+
+            Button {
+                showSettings = true
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 18))
+                    .foregroundStyle(LanvanTheme.textPrimary)
+                    .frame(width: 36, height: 36)
+            }
+            .accessibilityLabel("Settings Menu")
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+        .background(LanvanTheme.headerSurface)
+        .overlay(
+            Rectangle()
+                .fill(LanvanTheme.borderSubtle)
+                .frame(height: 1),
+            alignment: .bottom
+        )
+    }
+
+    private var headerStatusLabel: String {
+        switch server.lifecycleState {
+        case .running: return "Running"
+        case .starting: return "Starting"
+        case .stopping: return "Stopping"
+        case .error: return "Error"
+        case .stopped: return "Stopped"
+        }
+    }
+
+    private var statusDotColor: Color {
+        switch server.lifecycleState {
+        case .running: return LanvanTheme.primaryBlue
+        case .starting, .stopping: return LanvanTheme.warningAmber
+        case .error: return LanvanTheme.dangerRedText
+        case .stopped: return LanvanTheme.textMuted
+        }
+    }
+
+    // MARK: - State 0: Stopped + No Network Card
+
+    private var stoppedNetworkWarningCard: some View {
+        HStack(alignment: .center, spacing: 14) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 22))
+                .foregroundStyle(LanvanTheme.warningAmber)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("No network connection")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(LanvanTheme.warningAmber)
+                Text("Connect to Wi-Fi or enable a hotspot before starting Lanvan.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(LanvanTheme.textMuted)
+            }
+            Spacer()
+        }
+        .padding(16)
+        .background(LanvanTheme.cardSurface)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(LanvanTheme.borderSubtle, lineWidth: 1))
+    }
+
+    // MARK: - State 1: Stopped Card
+
+    private var stoppedServerCard: some View {
+        VStack(spacing: 18) {
+            Text("Start Lanvan to share files with devices on your local network.")
+                .font(.system(size: 14))
+                .foregroundStyle(LanvanTheme.textMuted)
+                .multilineTextAlignment(.center)
+                .lineSpacing(4)
 
             if let err = server.lastError, server.lifecycleState == .error {
                 Text(err)
-                    .font(.caption)
-                    .foregroundStyle(.red)
+                    .font(.system(size: 12))
+                    .foregroundStyle(LanvanTheme.dangerRedText)
+                    .multilineTextAlignment(.center)
             }
 
             Button {
                 toggleServer()
             } label: {
-                HStack {
+                HStack(spacing: 8) {
                     if isBusy {
-                        ProgressView().tint(.white)
+                        ProgressView().tint(LanvanTheme.bgSurface)
                     } else {
-                        Image(systemName: isRunning ? "stop.fill" : "play.fill")
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 13))
                     }
-                    Text(isRunning ? "Stop Server" : "Start Server")
-                        .fontWeight(.semibold)
+                    Text("Start Lanvan")
+                        .font(.system(size: 14, weight: .bold))
                 }
+                .foregroundStyle(LanvanTheme.bgSurface)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 12)
+                .frame(height: 48)
+                .background(LanvanTheme.primaryBlue)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
-            .buttonStyle(.borderedProminent)
-            .tint(isRunning ? .red : .blue)
             .disabled(isBusy)
         }
-        .padding()
-        .background(Color(.secondarySystemBackground))
+        .padding(24)
+        .background(LanvanTheme.cardSurface)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(LanvanTheme.borderSubtle, lineWidth: 1))
     }
 
-    private var connectionCard: some View {
-        VStack(spacing: 12) {
-            Text("Scan or open on any device on your Wi-Fi")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+    // MARK: - State 2: Running + Connected Card
+
+    private var runningConnectedCard: some View {
+        VStack(spacing: 14) {
+            Text("Your files are available on this network.")
+                .font(.system(size: 14))
+                .foregroundStyle(LanvanTheme.textMuted)
+                .multilineTextAlignment(.center)
 
             QRCodeView(content: lanURLString)
-                .frame(width: 180, height: 180)
+                .frame(width: 192, height: 192)
+                .padding(8)
+                .background(Color.white)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .onTapGesture {
+                    showWebPortal = true
+                }
 
-            Text(lanURLString)
-                .font(.system(.subheadline, design: .monospaced).weight(.semibold))
-                .textSelection(.enabled)
+            Text("Scan to connect")
+                .font(.system(size: 12))
+                .foregroundStyle(LanvanTheme.textMuted)
+
+            Button {
+                showWebPortal = true
+            } label: {
+                Text(lanURLString)
+                    .font(.system(size: 16, weight: .bold, design: .monospaced))
+                    .foregroundStyle(LanvanTheme.primaryBlue)
+            }
+
+            Text("If another device cannot reach this URL, enable Local Network for Lanvan / LiveContainer in iOS Settings.")
+                .font(.system(size: 11))
+                .foregroundStyle(LanvanTheme.textMuted)
+                .multilineTextAlignment(.center)
 
             HStack(spacing: 12) {
                 Button {
                     UIPasteboard.general.string = lanURLString
+                    copiedAddress = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                        copiedAddress = false
+                    }
                 } label: {
-                    Label("Copy URL", systemImage: "doc.on.doc")
-                        .frame(maxWidth: .infinity)
+                    HStack(spacing: 6) {
+                        Image(systemName: copiedAddress ? "checkmark" : "doc.on.doc")
+                        Text(copiedAddress ? "Copied" : "Copy")
+                    }
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(LanvanTheme.textPrimary)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 46)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(LanvanTheme.borderOutline, lineWidth: 1)
+                    )
                 }
-                .buttonStyle(.bordered)
 
                 Button {
-                    showWebPortal = true
+                    toggleServer()
                 } label: {
-                    Label("Open Portal", systemImage: "safari")
+                    Text("Stop Lanvan")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(LanvanTheme.dangerRedText)
                         .frame(maxWidth: .infinity)
+                        .frame(height: 46)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(LanvanTheme.dangerRed, lineWidth: 1)
+                        )
                 }
-                .buttonStyle(.bordered)
+                .disabled(isBusy)
             }
         }
-        .padding()
-        .background(Color(.secondarySystemBackground))
+        .padding(24)
+        .background(LanvanTheme.cardSurface)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(LanvanTheme.borderSubtle, lineWidth: 1))
     }
 
+    // MARK: - State 3: Running + Network Degraded Card
+
+    private var runningDegradedCard: some View {
+        VStack(spacing: 12) {
+            ZStack {
+                Circle()
+                    .fill(LanvanTheme.warningAmberTint)
+                    .frame(width: 48, height: 48)
+                Image(systemName: "wifi.slash")
+                    .font(.system(size: 20))
+                    .foregroundStyle(LanvanTheme.warningAmber)
+            }
+
+            Text("Network unavailable")
+                .font(.system(size: 18, weight: .bold))
+                .foregroundStyle(LanvanTheme.textPrimary)
+
+            Text("Lanvan is still running, but other devices cannot connect right now. Reconnect to Wi-Fi or enable a hotspot to resume sharing.")
+                .font(.system(size: 13))
+                .foregroundStyle(LanvanTheme.textMuted)
+                .multilineTextAlignment(.center)
+                .lineSpacing(3)
+
+            Text("Your files are safe.")
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(LanvanTheme.primaryBlue)
+
+            Button {
+                showWebPortal = true
+            } label: {
+                Text("Open Local Portal (127.0.0.1)")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(LanvanTheme.warningAmber)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 46)
+                    .background(LanvanTheme.warningAmberTint)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(LanvanTheme.warningAmber.opacity(0.45), lineWidth: 1)
+                    )
+            }
+
+            Button {
+                toggleServer()
+            } label: {
+                Text("Stop Lanvan")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(LanvanTheme.textPrimary)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 46)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(LanvanTheme.borderOutline, lineWidth: 1)
+                    )
+            }
+            .disabled(isBusy)
+        }
+        .padding(24)
+        .background(LanvanTheme.cardSurface)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(LanvanTheme.warningAmber.opacity(0.4), lineWidth: 1))
+    }
+
+    // MARK: - Share From iPhone Card
+
     private var quickImportCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             Text("SHARE FROM IPHONE")
-                .font(.caption2.weight(.bold))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 11, weight: .bold))
+                .tracking(0.8)
+                .foregroundStyle(LanvanTheme.primaryBlue)
 
             HStack(spacing: 12) {
                 Button {
                     showFileImporter = true
                 } label: {
                     Label("Add Files", systemImage: "folder.badge.plus")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(LanvanTheme.textPrimary)
                         .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(LanvanTheme.borderOutline, lineWidth: 1)
+                        )
                 }
-                .buttonStyle(.bordered)
 
                 PhotosPicker(
                     selection: $selectedPhotoItems,
@@ -205,63 +428,104 @@ struct DashboardView: View {
                     matching: .any(of: [.images, .videos])
                 ) {
                     Label("Add Photos", systemImage: "photo.on.rectangle.angled")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(LanvanTheme.textPrimary)
                         .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(LanvanTheme.borderOutline, lineWidth: 1)
+                        )
                 }
-                .buttonStyle(.bordered)
             }
 
             if let importStatusMessage {
                 Text(importStatusMessage)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 12))
+                    .foregroundStyle(LanvanTheme.primaryBlue)
             }
         }
-        .padding()
-        .background(Color(.secondarySystemBackground))
+        .padding(20)
+        .background(LanvanTheme.cardSurface)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(LanvanTheme.borderSubtle, lineWidth: 1))
     }
+
+    // MARK: - Storage Card (Matches Android STORAGE card)
 
     private var storageCard: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("STORAGE")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(.secondary)
-                Text(ByteCountFormatter.string(fromByteCount: storageBytes, countStyle: .file))
-                    .font(.headline)
-            }
-            Spacer()
-            Button("Manage") {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("STORAGE")
+                .font(.system(size: 11, weight: .bold))
+                .tracking(0.8)
+                .foregroundStyle(LanvanTheme.primaryBlue)
+
+            Text(ByteCountFormatter.string(fromByteCount: storageBytes, countStyle: .file))
+                .font(.system(size: 20, weight: .bold))
+                .foregroundStyle(LanvanTheme.textSecondary)
+
+            Text("Uploaded files & clipboard history")
+                .font(.system(size: 12))
+                .foregroundStyle(LanvanTheme.textMuted)
+                .padding(.bottom, 10)
+
+            Button {
                 showStorageManager = true
+            } label: {
+                Label("Manage Storage", systemImage: "internaldrive")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(LanvanTheme.primaryBlue)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 46)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(LanvanTheme.primaryBlue, lineWidth: 1)
+                    )
             }
-            .buttonStyle(.bordered)
         }
-        .padding()
-        .background(Color(.secondarySystemBackground))
+        .padding(20)
+        .background(LanvanTheme.cardSurface)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(LanvanTheme.borderSubtle, lineWidth: 1))
     }
 
-    private var backgroundNoticeCard: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "info.circle")
-                .foregroundStyle(.blue)
-            Text("Keep Lanvan open in the foreground during transfers. iOS suspends backgrounded servers after a short grace period.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+    // MARK: - Support Card (Matches Android SUPPORT card)
+
+    private var supportCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("SUPPORT")
+                .font(.system(size: 11, weight: .bold))
+                .tracking(0.8)
+                .foregroundStyle(LanvanTheme.primaryBlue)
+
+            Text("Enjoying Lanvan?")
+                .font(.system(size: 16, weight: .bold))
+                .foregroundStyle(LanvanTheme.textSecondary)
+
+            Text("Every star represents trust and appreciation for Lanvan.")
+                .font(.system(size: 12))
+                .foregroundStyle(LanvanTheme.textMuted)
+                .padding(.bottom, 10)
+
+            Link(destination: URL(string: "https://github.com/devprobs/lanvan")!) {
+                Label("Star on GitHub", systemImage: "heart")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(LanvanTheme.textPrimary)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 46)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(LanvanTheme.borderOutline, lineWidth: 1)
+                    )
+            }
         }
-        .padding()
-        .background(Color(.secondarySystemBackground))
+        .padding(20)
+        .background(LanvanTheme.cardSurface)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(LanvanTheme.borderSubtle, lineWidth: 1))
     }
 
-    private var statusColor: Color {
-        switch server.lifecycleState {
-        case .running: return .green
-        case .starting, .stopping: return .orange
-        case .error: return .red
-        case .stopped: return .secondary
-        }
-    }
+    // MARK: - Actions
 
     private func toggleServer() {
         Task {
