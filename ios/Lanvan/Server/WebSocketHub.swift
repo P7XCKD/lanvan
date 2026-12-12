@@ -437,10 +437,9 @@ public final class WebSocketHub: @unchecked Sendable {
 
     // MARK: - Shutdown
 
-    public func shutdown() async {
-        broadcastUIEvent(type: "server_shutdown", payload: ["reason": "Server shutting down", "graceful_time": 1.0])
-
+    private func drainAllClientsForShutdown() -> [ClientEntry] {
         lock.lock()
+        defer { lock.unlock() }
         let allEntries = Array(fileEventClients.values)
             + Array(clipboardClients.values)
             + Array(uploadStatusClients.values)
@@ -450,7 +449,13 @@ public final class WebSocketHub: @unchecked Sendable {
         uploadStatusClients.removeAll()
         uiEventClients.removeAll()
         uploadSubscribers.removeAll()
-        lock.unlock()
+        return allEntries
+    }
+
+    public func shutdown() async {
+        broadcastUIEvent(type: "server_shutdown", payload: ["reason": "Server shutting down", "graceful_time": 1.0])
+
+        let allEntries = drainAllClientsForShutdown()
 
         for entry in allEntries {
             let channel = entry.channel
@@ -459,7 +464,7 @@ public final class WebSocketHub: @unchecked Sendable {
                 var closeBuf = channel.allocator.buffer(capacity: 2)
                 closeBuf.writeInteger(UInt16(1001)) // Going Away
                 let frame = WebSocketFrame(fin: true, opcode: .connectionClose, data: closeBuf)
-                channel.writeAndFlush(NIOAny(frame)).whenComplete { _ in
+                channel.writeAndFlush(frame).whenComplete { _ in
                     channel.close(promise: promise)
                 }
             }
@@ -478,7 +483,7 @@ public final class WebSocketHub: @unchecked Sendable {
             var buffer = channel.allocator.buffer(capacity: text.utf8.count)
             buffer.writeString(text)
             let frame = WebSocketFrame(fin: true, opcode: .text, data: buffer)
-            channel.writeAndFlush(NIOAny(frame)).whenFailure { [weak self] _ in
+            channel.writeAndFlush(frame).whenFailure { [weak self] _ in
                 self?.unregisterClient(connId: connId, kind: kind)
                 channel.close(promise: nil)
             }

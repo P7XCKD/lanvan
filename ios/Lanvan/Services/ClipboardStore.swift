@@ -308,7 +308,7 @@ public final class ClipboardStore: @unchecked Sendable {
         do {
             try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
             var usedNames: Set<String> = []
-            var entries: [(url: URL, archiveName: String)] = []
+            var entries: [ZipArchiveWriter.Entry] = []
 
             for item in targets {
                 let rawName: String
@@ -334,10 +334,10 @@ public final class ClipboardStore: @unchecked Sendable {
 
                 let tempFile = stagingDir.appendingPathComponent(candidate)
                 try fileBytes.write(to: tempFile, options: .atomic)
-                entries.append((url: tempFile, archiveName: candidate))
+                entries.append(ZipArchiveWriter.Entry(sourceURL: tempFile, archivePath: candidate))
             }
 
-            try ZipArchiveWriter.writeZip(entries: entries, to: zipURL)
+            try ZipArchiveWriter.writeArchive(entries: entries, to: zipURL)
             let size = VersionStore.fileSize(zipURL)
             return .archive(url: zipURL, size: size)
         } catch {

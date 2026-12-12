@@ -697,7 +697,7 @@ public final class Router: @unchecked Sendable {
         return [:]
     }
 
-    private static func parseFormURLEncoded(_ text: String) -> [String: String] {
+    public static func parseFormURLEncoded(_ text: String) -> [String: String] {
         var result: [String: String] = [:]
         for pair in text.split(separator: "&") {
             let kv = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)

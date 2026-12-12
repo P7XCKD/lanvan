@@ -427,7 +427,7 @@ final class HTTPServerHandler: ChannelInboundHandler, RemovableChannelHandler {
                 guard !self.isClosed, let chunkData, !chunkData.isEmpty else {
                     self.cleanupResources()
                     let endPromise = context.eventLoop.makePromise(of: Void.self)
-                    context.writeAndFlush(wrapOutboundOut(.end(nil)), promise: endPromise)
+                    context.writeAndFlush(self.wrapOutboundOut(.end(nil)), promise: endPromise)
                     if !keepAlive {
                         endPromise.futureResult.whenComplete { _ in
                             context.close(promise: nil)
@@ -439,7 +439,7 @@ final class HTTPServerHandler: ChannelInboundHandler, RemovableChannelHandler {
                 var buffer = context.channel.allocator.buffer(capacity: chunkData.count)
                 buffer.writeBytes(chunkData)
                 let nextRemaining = remaining - Int64(chunkData.count)
-                context.writeAndFlush(wrapOutboundOut(.body(.byteBuffer(buffer)))).whenComplete { result in
+                context.writeAndFlush(self.wrapOutboundOut(.body(.byteBuffer(buffer)))).whenComplete { result in
                     switch result {
                     case .success:
                         self.streamNextChunk(handle: handle, remaining: nextRemaining, context: context, keepAlive: keepAlive)
