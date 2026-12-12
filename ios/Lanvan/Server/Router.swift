@@ -593,8 +593,8 @@ public final class Router: @unchecked Sendable {
             "qr_endpoint": "/api/qr-code?gen=\(gen)",
             "qr_network_consistency": "PASS",
             "port_\(port)": "BOUND",
-            "mdns_refcount": 1,
-            "mdns_resources": "ACTIVE",
+            "mdns_refcount": 0,
+            "mdns_resources": "INACTIVE",
             "event_loop_resources": "CLEAN",
             "duplicate_logger_handlers": 1,
             "server_generation": gen,
@@ -641,9 +641,6 @@ public final class Router: @unchecked Sendable {
         let ip = net.ipAddress ?? "127.0.0.1"
         let portSuffix = (port == defaultPort) ? "" : ":\(port)"
         let baseURL = "\(scheme)://\(ip)\(portSuffix)"
-        let rawHost = ProcessInfo.processInfo.hostName
-        let mdnsHost = rawHost.lowercased().hasSuffix(".local") ? rawHost : "\(rawHost).local"
-        let mdnsURL = "\(scheme)://\(mdnsHost)\(portSuffix)"
 
         return jsonResponse([
             "status": "success",
@@ -651,13 +648,13 @@ public final class Router: @unchecked Sendable {
             "lan_ip_url": baseURL,
             "is_docker": false,
             "docker_needs_host_env": false,
-            "hostname": rawHost,
+            "hostname": ProcessInfo.processInfo.hostName,
             "mdns": [
-                "status": net.available ? "active" : "inactive",
-                "active": net.available,
+                "status": "inactive",
+                "active": false,
                 "service_name": "Lanvan",
-                "url": mdnsURL,
-                "mdns_url": mdnsURL,
+                "url": "",
+                "mdns_url": "",
                 "ip_url": baseURL
             ],
             "hybrid_url": baseURL,
@@ -692,16 +689,13 @@ public final class Router: @unchecked Sendable {
         let defaultPort = tls ? 443 : 80
         let ip = net.ipAddress ?? "127.0.0.1"
         let portSuffix = (port == defaultPort) ? "" : ":\(port)"
-        let rawHost = ProcessInfo.processInfo.hostName
-        let mdnsHost = rawHost.lowercased().hasSuffix(".local") ? rawHost : "\(rawHost).local"
-        let mdnsURL = "\(scheme)://\(mdnsHost)\(portSuffix)"
         return jsonResponse([
-            "status": net.available ? "active" : "inactive",
-            "mdns_active": net.available,
+            "status": "inactive",
+            "mdns_active": false,
             "service_name": "Lanvan",
-            "hostname": mdnsHost,
-            "url": mdnsURL,
-            "mdns_url": mdnsURL,
+            "hostname": "",
+            "url": "",
+            "mdns_url": "",
             "ip_url": "\(scheme)://\(ip)\(portSuffix)"
         ])
     }

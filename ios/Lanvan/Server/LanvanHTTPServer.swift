@@ -49,7 +49,6 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
 
     private var eventLoopGroup: NIOTSEventLoopGroup?
     private var serverChannel: Channel?
-    private var bonjourService: NetService?
     private let stateQueue = DispatchQueue(label: "com.probz.lanvan.server-lifecycle")
     private let ioQueue = DispatchQueue(label: "com.probz.lanvan.file-io", qos: .userInitiated, attributes: .concurrent)
 
@@ -151,12 +150,6 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
             await MainActor.run {
                 self.boundPort = actualPort
                 self.lifecycleState = .running
-                if enableBonjour {
-                    let serviceType = useTLS ? "_https._tcp." : "_http._tcp."
-                    let service = NetService(domain: "local.", type: serviceType, name: "Lanvan", port: Int32(actualPort))
-                    service.publish()
-                    self.bonjourService = service
-                }
             }
         } catch {
             try? await group.shutdownGracefully()
@@ -175,8 +168,6 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
 
         await MainActor.run {
             self.lifecycleState = .stopping
-            self.bonjourService?.stop()
-            self.bonjourService = nil
         }
 
         await webSocketHub.shutdown()

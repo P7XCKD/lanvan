@@ -1,4 +1,6 @@
 import SwiftUI
+import UIKit
+import MessageUI
 
 private enum SettingsTheme {
     static let bgSurface = Color(red: 0x12 / 255, green: 0x13 / 255, blue: 0x16 / 255)
@@ -229,10 +231,13 @@ private struct SendFeedbackView: View {
     let useHTTPS: Bool
 
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.openURL) private var openURL
     @State private var feedbackText = ""
     @State private var includeDiagnostics = true
-    @State private var copiedNotice = false
+    @State private var showMailComposer = false
+    @State private var showShareSheet = false
+    @State private var preparedBody = ""
+    @State private var preparedAttachmentURL: URL?
+    @State private var preparedAttachmentData: Data?
 
     var body: some View {
         ZStack {
@@ -301,17 +306,35 @@ private struct SendFeedbackView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
 
-                if copiedNotice {
-                    Text("Feedback copied to clipboard (no Mail app configured).")
-                        .font(.system(size: 12))
-                        .foregroundStyle(SettingsTheme.primaryBlue)
-                }
-
                 Spacer()
             }
             .padding(24)
         }
         .preferredColorScheme(.dark)
+        .sheet(isPresented: $showMailComposer) {
+            MailComposeRepresentable(
+                recipient: "p7xckd@gmail.com",
+                subject: "Lanvan Feedback",
+                body: preparedBody,
+                attachmentData: preparedAttachmentData,
+                attachmentFilename: "lanvan-diagnostic-report.txt"
+            ) {
+                dismiss()
+            }
+        }
+        .sheet(isPresented: $showShareSheet) {
+            ActivityShareRepresentable(
+                items: preparedShareItems()
+            )
+        }
+    }
+
+    private func preparedShareItems() -> [Any] {
+        var items: [Any] = [preparedBody]
+        if let url = preparedAttachmentURL {
+            items.append(url)
+        }
+        return items
     }
 
     private func submitFeedback() {
@@ -321,32 +344,84 @@ private struct SendFeedbackView: View {
 
         var emailBody = "Hello Lanvan team,\n\n\(bodyText)\n"
         if includeDiagnostics {
-            emailBody += "\n--- Diagnostics ---\n"
-            emailBody += "Platform: iOS (\(UIDevice.current.systemVersion))\n"
-            emailBody += "Device: \(UIDevice.current.model)\n"
-            emailBody += "Lanvan version: \(appVersion)\n"
-            emailBody += "Server running: \(isServerRunning ? "Yes" : "No")\n"
-            emailBody += "Protocol: \(useHTTPS ? "HTTPS" : "HTTP")\n"
+            emailBody += "\nI've attached a diagnostic report to help investigate this issue.\n"
         }
         emailBody += "\nThank you,\nLanvan user"
 
-        var comps = URLComponents()
-        comps.scheme = "mailto"
-        comps.path = "p7xckd@gmail.com"
-        comps.queryItems = [
-            URLQueryItem(name: "subject", value: "Lanvan Feedback"),
-            URLQueryItem(name: "body", value: emailBody)
-        ]
+        if includeDiagnostics {
+            let report = """
+            Lanvan iOS Diagnostic Report
+            Generated: \(ISO8601DateFormatter().string(from: Date()))
+            Platform: iOS (\(UIDevice.current.systemVersion))
+            Device: \(UIDevice.current.model)
+            Lanvan version: \(appVersion)
+            Server running: \(isServerRunning ? "Yes" : "No")
+            Protocol: \(useHTTPS ? "HTTPS" : "HTTP")
+            Port: 5000
+            """
+            let data = Data(report.utf8)
+            preparedAttachmentData = data
+            let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("lanvan-diagnostic-report.txt")
+            try? data.write(to: tmpURL, options: .atomic)
+            preparedAttachmentURL = tmpURL
+        } else {
+            preparedAttachmentData = nil
+            preparedAttachmentURL = nil
+        }
 
-        if let url = comps.url {
-            openURL(url) { accepted in
-                if !accepted {
-                    UIPasteboard.general.string = emailBody
-                    copiedNotice = true
-                } else {
-                    dismiss()
-                }
+        preparedBody = emailBody
+
+        if MFMailComposeViewController.canSendMail() {
+            showMailComposer = true
+        } else {
+            showShareSheet = true
+        }
+    }
+}
+
+private struct MailComposeRepresentable: UIViewControllerRepresentable {
+    let recipient: String
+    let subject: String
+    let body: String
+    let attachmentData: Data?
+    let attachmentFilename: String
+    let onFinish: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onFinish: onFinish)
+    }
+
+    func makeUIViewController(context: Context) -> MFMailComposeViewController {
+        let vc = MFMailComposeViewController()
+        vc.mailComposeDelegate = context.coordinator
+        vc.setToRecipients([recipient])
+        vc.setSubject(subject)
+        vc.setMessageBody(body, isHTML: false)
+        if let attachmentData {
+            vc.addAttachmentData(attachmentData, mimeType: "text/plain", fileName: attachmentFilename)
+        }
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: MFMailComposeViewController, context: Context) {}
+
+    final class Coordinator: NSObject, MFMailComposeViewControllerDelegate {
+        let onFinish: () -> Void
+        init(onFinish: @escaping () -> Void) { self.onFinish = onFinish }
+        func mailComposeController(_ controller: MFMailComposeViewController, didFinishWith result: MFMailComposeResult, error: Error?) {
+            controller.dismiss(animated: true) {
+                self.onFinish()
             }
         }
     }
+}
+
+private struct ActivityShareRepresentable: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
