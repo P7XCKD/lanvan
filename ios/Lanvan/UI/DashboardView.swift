@@ -29,6 +29,7 @@ struct DashboardView: View {
 
     @AppStorage("lanvan_use_https") private var useHTTPS = false
     @AppStorage("lanvan_auto_clear") private var autoClearOnStop = false
+    @AppStorage("lanvan_keep_alive_bg") private var keepAliveBackground = false
 
     @State private var showSettings = false
     @State private var showWebPortal = false
@@ -87,6 +88,7 @@ struct DashboardView: View {
             SettingsView(
                 useHTTPS: $useHTTPS,
                 autoClearOnStop: $autoClearOnStop,
+                keepAliveBackground: $keepAliveBackground,
                 isServerRunning: isRunning || isBusy
             )
             .preferredColorScheme(.dark)
@@ -123,6 +125,20 @@ struct DashboardView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(alertMessage ?? "")
+        }
+        .onChange(of: server.lifecycleState) { state in
+            if state == .running && keepAliveBackground {
+                BackgroundKeepAliveManager.shared.start()
+            } else {
+                BackgroundKeepAliveManager.shared.stop()
+            }
+        }
+        .onChange(of: keepAliveBackground) { enabled in
+            if enabled && server.lifecycleState == .running {
+                BackgroundKeepAliveManager.shared.start()
+            } else {
+                BackgroundKeepAliveManager.shared.stop()
+            }
         }
         .onAppear {
             _ = networkMonitor.refreshNow()

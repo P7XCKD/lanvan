@@ -13,10 +13,12 @@ private enum SettingsTheme {
 struct SettingsView: View {
     @Binding var useHTTPS: Bool
     @Binding var autoClearOnStop: Bool
+    @Binding var keepAliveBackground: Bool
     let isServerRunning: Bool
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
+    @State private var showFeedbackSheet = false
 
     var body: some View {
         ZStack {
@@ -108,21 +110,52 @@ struct SettingsView: View {
                             .tracking(0.8)
                             .foregroundStyle(SettingsTheme.primaryBlue)
 
-                        Text("Keep Lanvan open in the foreground during large transfers. The screen stays awake automatically while Lanvan is running.")
-                            .font(.system(size: 12))
-                            .foregroundStyle(SettingsTheme.textMuted)
-                            .padding(16)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(SettingsTheme.cardSurface)
-                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Keep Alive in Background")
+                                    .font(.system(size: 14, weight: .bold))
+                                    .foregroundStyle(SettingsTheme.textPrimary)
+                                Text("Uses low-power location only while Lanvan is running so iOS does not suspend transfers, and stops automatically when Lanvan stops.")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(SettingsTheme.textMuted)
+                            }
+                            Spacer()
+                            Toggle("", isOn: $keepAliveBackground)
+                                .labelsHidden()
+                                .tint(SettingsTheme.primaryBlue)
+                        }
+                        .padding(16)
+                        .background(SettingsTheme.cardSurface)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(SettingsTheme.borderSubtle, lineWidth: 1))
                     }
 
-                    // GROUP 4: SUPPORT
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("ABOUT")
+                    // GROUP 4: FEEDBACK & ABOUT
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("FEEDBACK & ABOUT")
                             .font(.system(size: 11, weight: .bold))
                             .tracking(0.8)
                             .foregroundStyle(SettingsTheme.primaryBlue)
+
+                        Button {
+                            showFeedbackSheet = true
+                        } label: {
+                            HStack {
+                                Image(systemName: "envelope")
+                                    .foregroundStyle(SettingsTheme.primaryBlue)
+                                Text("Send Feedback")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(SettingsTheme.textPrimary)
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(SettingsTheme.textMuted)
+                            }
+                            .padding(16)
+                            .background(SettingsTheme.cardSurface)
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(SettingsTheme.borderSubtle, lineWidth: 1))
+                        }
 
                         Button {
                             if let url = URL(string: "https://github.com/devprobs/lanvan") {
@@ -151,6 +184,10 @@ struct SettingsView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .sheet(isPresented: $showFeedbackSheet) {
+            SendFeedbackView(isServerRunning: isServerRunning, useHTTPS: useHTTPS)
+                .preferredColorScheme(.dark)
+        }
     }
 
     private func protocolOptionCard(
@@ -183,6 +220,133 @@ struct SettingsView: View {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .stroke(selected ? SettingsTheme.primaryBlue.opacity(0.6) : SettingsTheme.borderSubtle, lineWidth: 1)
             )
+        }
+    }
+}
+
+private struct SendFeedbackView: View {
+    let isServerRunning: Bool
+    let useHTTPS: Bool
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    @State private var feedbackText = ""
+    @State private var includeDiagnostics = true
+    @State private var copiedNotice = false
+
+    var body: some View {
+        ZStack {
+            SettingsTheme.bgSurface.ignoresSafeArea()
+
+            VStack(alignment: .leading, spacing: 16) {
+                HStack {
+                    Text("Send Feedback")
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundStyle(SettingsTheme.textPrimary)
+                    Spacer()
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(SettingsTheme.textMuted)
+                            .frame(width: 32, height: 32)
+                    }
+                }
+
+                ZStack(alignment: .topLeading) {
+                    if feedbackText.isEmpty {
+                        Text("Describe your issue or feedback...")
+                            .font(.system(size: 14))
+                            .foregroundStyle(SettingsTheme.textMuted)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 14)
+                    }
+                    TextEditor(text: $feedbackText)
+                        .scrollContentBackground(.hidden)
+                        .font(.system(size: 14))
+                        .foregroundStyle(SettingsTheme.textPrimary)
+                        .padding(8)
+                }
+                .frame(height: 140)
+                .background(SettingsTheme.cardSurface)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(SettingsTheme.borderSubtle, lineWidth: 1))
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Include diagnostic information")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(SettingsTheme.textPrimary)
+                        Text("Attaches a plain-text report with version and server state")
+                            .font(.system(size: 12))
+                            .foregroundStyle(SettingsTheme.textMuted)
+                    }
+                    Spacer()
+                    Toggle("", isOn: $includeDiagnostics)
+                        .labelsHidden()
+                        .tint(SettingsTheme.primaryBlue)
+                }
+                .padding(.vertical, 4)
+
+                Button {
+                    submitFeedback()
+                } label: {
+                    Text("Send Feedback")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(SettingsTheme.bgSurface)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 48)
+                        .background(SettingsTheme.primaryBlue)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
+                if copiedNotice {
+                    Text("Feedback copied to clipboard (no Mail app configured).")
+                        .font(.system(size: 12))
+                        .foregroundStyle(SettingsTheme.primaryBlue)
+                }
+
+                Spacer()
+            }
+            .padding(24)
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private func submitFeedback() {
+        let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.1.5"
+        let trimmed = feedbackText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bodyText = trimmed.isEmpty ? "[Enter Your Feedback Here]" : trimmed
+
+        var emailBody = "Hello Lanvan team,\n\n\(bodyText)\n"
+        if includeDiagnostics {
+            emailBody += "\n--- Diagnostics ---\n"
+            emailBody += "Platform: iOS (\(UIDevice.current.systemVersion))\n"
+            emailBody += "Device: \(UIDevice.current.model)\n"
+            emailBody += "Lanvan version: \(appVersion)\n"
+            emailBody += "Server running: \(isServerRunning ? "Yes" : "No")\n"
+            emailBody += "Protocol: \(useHTTPS ? "HTTPS" : "HTTP")\n"
+        }
+        emailBody += "\nThank you,\nLanvan user"
+
+        var comps = URLComponents()
+        comps.scheme = "mailto"
+        comps.path = "p7xckd@gmail.com"
+        comps.queryItems = [
+            URLQueryItem(name: "subject", value: "Lanvan Feedback"),
+            URLQueryItem(name: "body", value: emailBody)
+        ]
+
+        if let url = comps.url {
+            openURL(url) { accepted in
+                if !accepted {
+                    UIPasteboard.general.string = emailBody
+                    copiedNotice = true
+                } else {
+                    dismiss()
+                }
+            }
         }
     }
 }
