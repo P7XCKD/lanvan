@@ -196,12 +196,12 @@ final class WebSocketStage4Tests: XCTestCase {
 
         // List & Get
         let (listData, listResp) = try await URLSession.shared.data(from: httpURL("/api/clipboard/list"))
-        XCTAssertEqual(listResp.statusCode, 200)
+        XCTAssertEqual((listResp as? HTTPURLResponse)?.statusCode, 200)
         let listJSON = try JSONSerialization.jsonObject(with: listData) as? [String: Any]
         XCTAssertEqual(listJSON?["count"] as? Int, 1)
 
         let (getData, getResp) = try await URLSession.shared.data(from: httpURL("/api/clipboard/get/\(itemId)"))
-        XCTAssertEqual(getResp.statusCode, 200)
+        XCTAssertEqual((getResp as? HTTPURLResponse)?.statusCode, 200)
         let getJSON = try JSONSerialization.jsonObject(with: getData) as? [String: Any]
         XCTAssertEqual((getJSON?["item"] as? [String: Any])?["data"] as? String, unicodeText)
 
@@ -219,7 +219,8 @@ final class WebSocketStage4Tests: XCTestCase {
         delReq.httpMethod = "DELETE"
         let (_, delResp) = try await URLSession.shared.data(for: delReq)
         XCTAssertEqual((delResp as! HTTPURLResponse).statusCode, 200)
-        XCTAssertEqual(try await receiveText(clipWS), "refresh")
+        let delUpdate = try await receiveText(clipWS)
+        XCTAssertEqual(delUpdate, "refresh")
 
         var clrReq = URLRequest(url: httpURL("/api/clipboard/clear"))
         clrReq.httpMethod = "DELETE"

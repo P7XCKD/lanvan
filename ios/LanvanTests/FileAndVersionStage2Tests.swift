@@ -56,7 +56,7 @@ final class FileAndVersionStage2Tests: XCTestCase {
         try Data("hello world".utf8).write(to: sampleURL)
 
         let (listData, listResp) = try await URLSession.shared.data(from: url("/api/files"))
-        XCTAssertEqual(listResp.statusCode, 200)
+        XCTAssertEqual((listResp as? HTTPURLResponse)?.statusCode, 200)
         let listJSON = try JSONSerialization.jsonObject(with: listData) as? [String: Any]
         let names = listJSON?["files"] as? [String] ?? []
         XCTAssertTrue(names.contains("hello.txt"))
@@ -81,7 +81,7 @@ final class FileAndVersionStage2Tests: XCTestCase {
         XCTAssertEqual(selfMoveResp.statusCode, 400)
 
         let (subListData, subListResp) = try await URLSession.shared.data(from: url("/api/folders/Docs/files"))
-        XCTAssertEqual(subListResp.statusCode, 200)
+        XCTAssertEqual((subListResp as? HTTPURLResponse)?.statusCode, 200)
         let subJSON = try JSONSerialization.jsonObject(with: subListData) as? [String: Any]
         XCTAssertEqual(subJSON?["count"] as? Int, 1)
 

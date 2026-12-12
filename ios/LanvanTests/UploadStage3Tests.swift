@@ -213,7 +213,7 @@ final class UploadStage3Tests: XCTestCase {
 
         // Check optimal chunk-size recommendation endpoint
         let (csData, csResp) = try await URLSession.shared.data(from: url("/api/upload/chunk-size/\(fullData.count)"))
-        XCTAssertEqual(csResp.statusCode, 200)
+        XCTAssertEqual((csResp as? HTTPURLResponse)?.statusCode, 200)
         let csJSON = try JSONSerialization.jsonObject(with: csData) as? [String: Any]
         XCTAssertNotNil(csJSON?["optimal_chunk_size"] as? Int)
 
@@ -245,7 +245,7 @@ final class UploadStage3Tests: XCTestCase {
         let (rsData, rsResp) = try await URLSession.shared.data(
             from: url("/api/upload/resume-status?filename=chunked.bin&parent_path=ChunkDir&total_parts=3&file_size=\(fullData.count)&chunk_size=\(chunkSize)")
         )
-        XCTAssertEqual(rsResp.statusCode, 200)
+        XCTAssertEqual((rsResp as? HTTPURLResponse)?.statusCode, 200)
         let rsJSON = try JSONSerialization.jsonObject(with: rsData) as? [String: Any]
         XCTAssertEqual(rsJSON?["resumable"] as? Bool, true)
         XCTAssertEqual((rsJSON?["received_parts"] as? [Int])?.sorted(), [1, 3])
@@ -348,7 +348,7 @@ final class UploadStage3Tests: XCTestCase {
         let (rsData, rsResp) = try await URLSession.shared.data(
             from: url("/api/upload/resume-status?filename=cancelled.bin&total_parts=3&file_size=768&chunk_size=256")
         )
-        XCTAssertEqual(rsResp.statusCode, 200)
+        XCTAssertEqual((rsResp as? HTTPURLResponse)?.statusCode, 200)
         let rsJSON = try JSONSerialization.jsonObject(with: rsData) as? [String: Any]
         XCTAssertEqual(rsJSON?["resumable"] as? Bool, false)
     }
@@ -556,7 +556,7 @@ final class UploadStage3Tests: XCTestCase {
         let (rsData, rsResp) = try await URLSession.shared.data(
             from: url("/api/upload/resume-status?filename=restart.bin&total_parts=2&file_size=1024&chunk_size=512")
         )
-        XCTAssertEqual(rsResp.statusCode, 200)
+        XCTAssertEqual((rsResp as? HTTPURLResponse)?.statusCode, 200)
         let rsJSON = try JSONSerialization.jsonObject(with: rsData) as? [String: Any]
         XCTAssertEqual(rsJSON?["resumable"] as? Bool, true)
         XCTAssertEqual(rsJSON?["received_parts"] as? [Int], [1])
@@ -586,7 +586,7 @@ final class UploadStage3Tests: XCTestCase {
         let (crsData, crsResp) = try await URLSession.shared.data(
             from: url("/api/upload/resume-status?filename=corrupt.bin&total_parts=2&file_size=1024&chunk_size=512")
         )
-        XCTAssertEqual(crsResp.statusCode, 200)
+        XCTAssertEqual((crsResp as? HTTPURLResponse)?.statusCode, 200)
         let crsJSON = try JSONSerialization.jsonObject(with: crsData) as? [String: Any]
         XCTAssertEqual(crsJSON?["resumable"] as? Bool, false)
         XCTAssertFalse(FileManager.default.fileExists(atPath: corruptManifestURL.path))
