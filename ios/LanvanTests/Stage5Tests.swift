@@ -76,4 +76,21 @@ final class Stage5Tests: XCTestCase {
         XCTAssertEqual(json?["CHUNK_SIZE"] as? Int, 65536)
         XCTAssertEqual(json?["HTTPS_ONLY"] as? Bool, false)
     }
+
+    func testQRCodePNGAndNetworkInfoMDNSSchema() async throws {
+        let qrURL = URL(string: "http://127.0.0.1:\(port)/api/qr-code?text=http://192.168.1.52:5000&size=140")!
+        let (qrData, qrResp) = try await URLSession.shared.data(from: qrURL)
+        let httpQR = qrResp as? HTTPURLResponse
+        XCTAssertEqual(httpQR?.statusCode, 200)
+        XCTAssertEqual(httpQR?.value(forHTTPHeaderField: "Content-Type"), "image/png")
+        XCTAssertEqual(qrData.prefix(4), Data([0x89, 0x50, 0x4E, 0x47])) // PNG signature
+
+        let netURL = URL(string: "http://127.0.0.1:\(port)/api/network-info")!
+        let (netData, netResp) = try await URLSession.shared.data(from: netURL)
+        XCTAssertEqual((netResp as? HTTPURLResponse)?.statusCode, 200)
+        let netJSON = try JSONSerialization.jsonObject(with: netData) as? [String: Any]
+        let mdns = netJSON?["mdns"] as? [String: Any]
+        XCTAssertNotNil(mdns?["status"] as? String)
+        XCTAssertNotNil(mdns?["url"] as? String)
+    }
 }

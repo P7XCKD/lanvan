@@ -1,5 +1,14 @@
 import Foundation
 import NIOHTTP1
+#if canImport(CoreImage)
+import CoreImage
+#endif
+#if canImport(ImageIO)
+import ImageIO
+#endif
+#if canImport(UniformTypeIdentifiers)
+import UniformTypeIdentifiers
+#endif
 
 /// Represents the outgoing HTTP response produced by `Router`.
 public enum RouteResponse: Sendable {
@@ -84,8 +93,18 @@ public final class Router: @unchecked Sendable {
                 return serveIOSCheck(headers: headers)
             case "/api/mdns-info":
                 return serveMDNSInfo()
+            case "/api/qr-code":
+                return serveQRCode(query: queryParams, headOnly: method == .HEAD)
             case "/api/aes-config":
                 return serveAESConfig()
+            case "/api/certificate-status":
+                return jsonResponse(["status": "success", "https_enabled": false, "has_certificate": false])
+            case "/api/logs":
+                return jsonResponse(["status": "success", "logs": []])
+            case "/api/task-stats":
+                return jsonResponse(["status": "success", "active_tasks": 0])
+            case "/api/upload/status":
+                return jsonResponse(["status": "success", "active_uploads": 0])
             case "/api/files":
                 return serveApiFiles()
             case "/api/folders":
@@ -164,7 +183,7 @@ public final class Router: @unchecked Sendable {
             let form = multipart?.fields ?? Self.parseRequestFields(headers: headers, body: body)
 
             switch pathOnly {
-            case "/upload", "/upload-auto":
+            case "/upload", "/upload-auto", "/upload-folder":
                 let parts = multipart?.files ?? []
                 let res = uploadAssembler.commitDirectUploads(uploadedParts: parts, parentPath: form["parent_path"])
                 return jsonResponse(res.payload, status: HTTPResponseStatus(statusCode: res.statusCode))
@@ -613,7 +632,9 @@ public final class Router: @unchecked Sendable {
         let gen = generationProvider()
         let ip = net.ipAddress ?? "127.0.0.1"
         let baseURL = "http://\(ip):\(port)"
-        let mdnsURL = "http://Lanvan.local:\(port)"
+        let rawHost = ProcessInfo.processInfo.hostName
+        let mdnsHost = rawHost.lowercased().hasSuffix(".local") ? rawHost : "\(rawHost).local"
+        let mdnsURL = "http://\(mdnsHost):\(port)"
 
         return jsonResponse([
             "status": "success",
@@ -621,10 +642,12 @@ public final class Router: @unchecked Sendable {
             "lan_ip_url": baseURL,
             "is_docker": false,
             "docker_needs_host_env": false,
-            "hostname": ProcessInfo.processInfo.hostName,
+            "hostname": rawHost,
             "mdns": [
+                "status": net.available ? "active" : "inactive",
                 "active": net.available,
                 "service_name": "Lanvan",
+                "url": mdnsURL,
                 "mdns_url": mdnsURL,
                 "ip_url": baseURL
             ],
@@ -656,13 +679,67 @@ public final class Router: @unchecked Sendable {
         let net = networkProvider()
         let port = portProvider()
         let ip = net.ipAddress ?? "127.0.0.1"
+        let rawHost = ProcessInfo.processInfo.hostName
+        let mdnsHost = rawHost.lowercased().hasSuffix(".local") ? rawHost : "\(rawHost).local"
+        let mdnsURL = "http://\(mdnsHost):\(port)"
         return jsonResponse([
-            "status": "success",
+            "status": net.available ? "active" : "inactive",
             "mdns_active": net.available,
             "service_name": "Lanvan",
-            "mdns_url": "http://Lanvan.local:\(port)",
+            "hostname": mdnsHost,
+            "url": mdnsURL,
+            "mdns_url": mdnsURL,
             "ip_url": "http://\(ip):\(port)"
         ])
+    }
+
+    private func serveQRCode(query: [String: String], headOnly: Bool) -> RouteResponse {
+        let net = networkProvider()
+        let port = portProvider()
+        let gen = generationProvider()
+        let defaultURL = "http://\(net.ipAddress ?? "127.0.0.1"):\(port)"
+        let text = (query["text"]?.isEmpty == false) ? query["text"]! : defaultURL
+        let requestedSize = min(max(Int(query["size"] ?? "") ?? 200, 64), 1024)
+
+        guard let pngData = Self.renderQRCodePNG(text: text, targetSize: requestedSize) else {
+            return jsonError(status: .internalServerError, message: "QR generation failed")
+        }
+
+        let headers = [
+            ("Cache-Control", "no-cache, no-store, must-revalidate"),
+            ("X-Server-Generation", "\(gen)")
+        ]
+        if headOnly {
+            return .data(status: .ok, contentType: "image/png", body: Data(), headers: headers + [("Content-Length", "\(pngData.count)")])
+        }
+        return .data(status: .ok, contentType: "image/png", body: pngData, headers: headers)
+    }
+
+    private static func renderQRCodePNG(text: String, targetSize: Int) -> Data? {
+        #if canImport(CoreImage) && canImport(ImageIO) && canImport(UniformTypeIdentifiers)
+        guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+        filter.setValue(Data(text.utf8), forKey: "inputMessage")
+        filter.setValue("L", forKey: "inputCorrectionLevel")
+        guard let outputImage = filter.outputImage else { return nil }
+
+        let extent = outputImage.extent.integral
+        guard extent.width > 0, extent.height > 0 else { return nil }
+        let scale = max(1.0, floor(Double(targetSize) / Double(extent.width)))
+        let scaled = outputImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+
+        let context = CIContext(options: [.useSoftwareRenderer: false])
+        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+
+        let mutableData = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(mutableData, UTType.png.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return mutableData as Data
+        #else
+        return nil
+        #endif
     }
 
     private func serveAESConfig() -> RouteResponse {
