@@ -226,6 +226,13 @@ struct SettingsView: View {
     }
 }
 
+private struct PreparedFeedbackPayload: Identifiable {
+    let id = UUID()
+    let body: String
+    let attachmentData: Data?
+    let attachmentURL: URL?
+}
+
 private struct SendFeedbackView: View {
     let isServerRunning: Bool
     let useHTTPS: Bool
@@ -233,11 +240,9 @@ private struct SendFeedbackView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var feedbackText = ""
     @State private var includeDiagnostics = true
-    @State private var showMailComposer = false
-    @State private var showShareSheet = false
-    @State private var preparedBody = ""
-    @State private var preparedAttachmentURL: URL?
-    @State private var preparedAttachmentData: Data?
+    @State private var mailPayload: PreparedFeedbackPayload?
+    @State private var sharePayload: PreparedFeedbackPayload?
+    @State private var copiedNotice = false
 
     var body: some View {
         ZStack {
@@ -306,47 +311,55 @@ private struct SendFeedbackView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
 
+                Button {
+                    let payload = buildPayload()
+                    UIPasteboard.general.string = payload.body
+                    copiedNotice = true
+                } label: {
+                    Text(copiedNotice ? "Copied Feedback & Diagnostics" : "Copy Feedback & Diagnostics")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(SettingsTheme.textPrimary)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(SettingsTheme.borderSubtle, lineWidth: 1)
+                        )
+                }
+
                 Spacer()
             }
             .padding(24)
         }
         .preferredColorScheme(.dark)
-        .sheet(isPresented: $showMailComposer) {
+        .sheet(item: $mailPayload) { payload in
             MailComposeRepresentable(
                 recipient: "p7xckd@gmail.com",
                 subject: "Lanvan Feedback",
-                body: preparedBody,
-                attachmentData: preparedAttachmentData,
+                body: payload.body,
+                attachmentData: payload.attachmentData,
                 attachmentFilename: "lanvan-diagnostic-report.txt"
             ) {
                 dismiss()
             }
         }
-        .sheet(isPresented: $showShareSheet) {
+        .sheet(item: $sharePayload) { payload in
             ActivityShareRepresentable(
-                items: preparedShareItems()
+                subject: "Lanvan Feedback",
+                body: payload.body,
+                attachmentURL: payload.attachmentURL
             )
         }
     }
 
-    private func preparedShareItems() -> [Any] {
-        var items: [Any] = [preparedBody]
-        if let url = preparedAttachmentURL {
-            items.append(url)
-        }
-        return items
-    }
-
-    private func submitFeedback() {
+    private func buildPayload() -> PreparedFeedbackPayload {
         let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.1.5"
         let trimmed = feedbackText.trimmingCharacters(in: .whitespacesAndNewlines)
         let bodyText = trimmed.isEmpty ? "[Enter Your Feedback Here]" : trimmed
 
         var emailBody = "Hello Lanvan team,\n\n\(bodyText)\n"
-        if includeDiagnostics {
-            emailBody += "\nI've attached a diagnostic report to help investigate this issue.\n"
-        }
-        emailBody += "\nThank you,\nLanvan user"
+        var attachmentData: Data?
+        var attachmentURL: URL?
 
         if includeDiagnostics {
             let report = """
@@ -359,22 +372,24 @@ private struct SendFeedbackView: View {
             Protocol: \(useHTTPS ? "HTTPS" : "HTTP")
             Port: 5000
             """
+            emailBody += "\n\(report)\n"
             let data = Data(report.utf8)
-            preparedAttachmentData = data
+            attachmentData = data
             let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("lanvan-diagnostic-report.txt")
             try? data.write(to: tmpURL, options: .atomic)
-            preparedAttachmentURL = tmpURL
-        } else {
-            preparedAttachmentData = nil
-            preparedAttachmentURL = nil
+            attachmentURL = tmpURL
         }
 
-        preparedBody = emailBody
+        emailBody += "\nThank you,\nLanvan user"
+        return PreparedFeedbackPayload(body: emailBody, attachmentData: attachmentData, attachmentURL: attachmentURL)
+    }
 
+    private func submitFeedback() {
+        let payload = buildPayload()
         if MFMailComposeViewController.canSendMail() {
-            showMailComposer = true
+            mailPayload = payload
         } else {
-            showShareSheet = true
+            sharePayload = payload
         }
     }
 }
@@ -417,10 +432,18 @@ private struct MailComposeRepresentable: UIViewControllerRepresentable {
 }
 
 private struct ActivityShareRepresentable: UIViewControllerRepresentable {
-    let items: [Any]
+    let subject: String
+    let body: String
+    let attachmentURL: URL?
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
+        var items: [Any] = [body]
+        if let attachmentURL {
+            items.append(attachmentURL)
+        }
+        let vc = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        vc.setValue(subject, forKey: "subject")
+        return vc
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}

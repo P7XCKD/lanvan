@@ -42,6 +42,7 @@ struct DashboardView: View {
     @State private var alertMessage: String?
     @State private var importStatusMessage: String?
     @State private var copiedAddress = false
+    @State private var storageTimer: Timer?
 
     private var isRunning: Bool { server.lifecycleState == .running }
     private var isBusy: Bool { server.lifecycleState == .starting || server.lifecycleState == .stopping }
@@ -145,6 +146,16 @@ struct DashboardView: View {
         .onAppear {
             _ = networkMonitor.refreshNow()
             refreshStorageUsage()
+            startStoragePolling()
+        }
+        .onDisappear {
+            storageTimer?.invalidate()
+            storageTimer = nil
+        }
+        .onChange(of: showStorageManager) { isOpen in
+            if !isOpen {
+                refreshStorageUsage()
+            }
         }
     }
 
@@ -573,7 +584,22 @@ struct DashboardView: View {
     }
 
     private func refreshStorageUsage() {
-        storageBytes = server.storagePaths.totalStorageBytes()
+        let paths = server.storagePaths
+        DispatchQueue.global(qos: .utility).async {
+            let bytes = paths.totalStorageBytes()
+            DispatchQueue.main.async {
+                self.storageBytes = bytes
+            }
+        }
+    }
+
+    private func startStoragePolling() {
+        storageTimer?.invalidate()
+        storageTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { _ in
+            if isRunning {
+                refreshStorageUsage()
+            }
+        }
     }
 
     private func clearStorage() {
@@ -593,34 +619,64 @@ struct DashboardView: View {
             importStatusMessage = "File import failed: \(error.localizedDescription)"
         case .success(let urls):
             guard !urls.isEmpty else { return }
-            Task.detached(priority: .userInitiated) {
-                try? server.storagePaths.ensureDirectoriesExist()
-                var addedNames: [String] = []
-                for url in urls {
-                    let accessed = url.startAccessingSecurityScopedResource()
-                    defer {
-                        if accessed { url.stopAccessingSecurityScopedResource() }
-                    }
-                    let safeName = FileService.sanitizeFilename(url.lastPathComponent)
-                    let finalName = safeName.isEmpty ? "imported_\(Int(Date().timeIntervalSince1970))" : safeName
-                    let staging = server.storagePaths.tempChunksDir.appendingPathComponent("imp_\(UUID().uuidString)_\(finalName)")
+            try? server.storagePaths.ensureDirectoriesExist()
+
+            // Coordinate & copy synchronously while security-scoped access is valid
+            var stagedFiles: [(name: String, tempURL: URL)] = []
+            var lastErr: String?
+            for url in urls {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer {
+                    if accessed { url.stopAccessingSecurityScopedResource() }
+                }
+
+                let safeName = FileService.sanitizeFilename(url.lastPathComponent)
+                let finalName = safeName.isEmpty ? "imported_\(Int(Date().timeIntervalSince1970))" : safeName
+                let staging = server.storagePaths.tempChunksDir.appendingPathComponent("imp_\(UUID().uuidString)_\(finalName)")
+
+                var coordError: NSError?
+                var copySuccess = false
+                NSFileCoordinator().coordinate(readingItemAt: url, options: .withoutChanges, error: &coordError) { coordinatedURL in
                     do {
-                        try FileManager.default.copyItem(at: url, to: staging)
-                        let (ok, _) = server.versionStore.createVersionTransaction(
-                            targetDir: "",
-                            filename: finalName,
-                            incomingFileURL: staging,
-                            uploadedBy: "ios_picker",
-                            changeType: "uploaded",
-                            mimeType: Router.mimeType(for: URL(fileURLWithPath: finalName).pathExtension)
-                        )
-                        if ok {
-                            addedNames.append(finalName)
-                        } else {
-                            try? FileManager.default.removeItem(at: staging)
+                        if FileManager.default.fileExists(atPath: staging.path) {
+                            try FileManager.default.removeItem(at: staging)
                         }
+                        try FileManager.default.copyItem(at: coordinatedURL, to: staging)
+                        copySuccess = true
                     } catch {
-                        try? FileManager.default.removeItem(at: staging)
+                        lastErr = error.localizedDescription
+                    }
+                }
+                if !copySuccess, let coordError {
+                    lastErr = coordError.localizedDescription
+                }
+                if copySuccess {
+                    stagedFiles.append((name: finalName, tempURL: staging))
+                } else {
+                    try? FileManager.default.removeItem(at: staging)
+                }
+            }
+
+            guard !stagedFiles.isEmpty else {
+                importStatusMessage = lastErr.map { "Could not read file: \($0)" } ?? "No files imported."
+                return
+            }
+
+            Task.detached(priority: .userInitiated) {
+                var addedNames: [String] = []
+                for item in stagedFiles {
+                    let (ok, _) = server.versionStore.createVersionTransaction(
+                        targetDir: "",
+                        filename: item.name,
+                        incomingFileURL: item.tempURL,
+                        uploadedBy: "ios_picker",
+                        changeType: "uploaded",
+                        mimeType: Router.mimeType(for: URL(fileURLWithPath: item.name).pathExtension)
+                    )
+                    if ok {
+                        addedNames.append(item.name)
+                    } else {
+                        try? FileManager.default.removeItem(at: item.tempURL)
                     }
                 }
                 if !addedNames.isEmpty {
