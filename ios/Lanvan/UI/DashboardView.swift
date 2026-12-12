@@ -27,6 +27,8 @@ struct DashboardView: View {
     @ObservedObject var server: LanvanHTTPServer
     @ObservedObject var networkMonitor: NetworkMonitor
 
+    @Environment(\.openURL) private var openURL
+
     @AppStorage("lanvan_use_https") private var useHTTPS = false
     @AppStorage("lanvan_auto_clear") private var autoClearOnStop = false
     @AppStorage("lanvan_keep_alive_bg") private var keepAliveBackground = false
@@ -295,7 +297,7 @@ struct DashboardView: View {
                 .background(Color.white)
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .onTapGesture {
-                    showWebPortal = true
+                    openInDefaultBrowser()
                 }
 
             Text("Scan to connect")
@@ -303,7 +305,7 @@ struct DashboardView: View {
                 .foregroundStyle(LanvanTheme.textMuted)
 
             Button {
-                showWebPortal = true
+                openInDefaultBrowser()
             } label: {
                 Text(lanURLString)
                     .font(.system(size: 16, weight: .bold, design: .monospaced))
@@ -577,6 +579,12 @@ struct DashboardView: View {
     private func clearStorage() {
         try? server.storagePaths.clearAllData()
         refreshStorageUsage()
+    }
+
+    private func openInDefaultBrowser() {
+        if let url = URL(string: lanURLString) ?? localPortalURL {
+            openURL(url)
+        }
     }
 
     private func handleImportedDocuments(_ result: Result<[URL], Error>) {
