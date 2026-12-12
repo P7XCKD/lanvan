@@ -64,11 +64,11 @@ struct DashboardView: View {
                         } else {
                             runningDegradedCard
                         }
+                        quickImportCard
                     } else {
                         stoppedServerCard
                     }
 
-                    quickImportCard
                     storageCard
                     supportCard
                 }

@@ -631,10 +631,10 @@ public final class Router: @unchecked Sendable {
         let port = portProvider()
         let gen = generationProvider()
         let ip = net.ipAddress ?? "127.0.0.1"
-        let baseURL = "http://\(ip):\(port)"
+        let portSuffix = (port == 80) ? "" : ":\(port)"
+        let baseURL = "http://\(ip)\(portSuffix)"
         let rawHost = ProcessInfo.processInfo.hostName
-        let mdnsHost = rawHost.lowercased().hasSuffix(".local") ? rawHost : "\(rawHost).local"
-        let mdnsURL = "http://\(mdnsHost):\(port)"
+        let mdnsURL = "http://lanvan.local\(portSuffix)"
 
         return jsonResponse([
             "status": "success",
@@ -679,17 +679,16 @@ public final class Router: @unchecked Sendable {
         let net = networkProvider()
         let port = portProvider()
         let ip = net.ipAddress ?? "127.0.0.1"
-        let rawHost = ProcessInfo.processInfo.hostName
-        let mdnsHost = rawHost.lowercased().hasSuffix(".local") ? rawHost : "\(rawHost).local"
-        let mdnsURL = "http://\(mdnsHost):\(port)"
+        let portSuffix = (port == 80) ? "" : ":\(port)"
+        let mdnsURL = "http://lanvan.local\(portSuffix)"
         return jsonResponse([
             "status": net.available ? "active" : "inactive",
             "mdns_active": net.available,
             "service_name": "Lanvan",
-            "hostname": mdnsHost,
+            "hostname": "lanvan.local",
             "url": mdnsURL,
             "mdns_url": mdnsURL,
-            "ip_url": "http://\(ip):\(port)"
+            "ip_url": "http://\(ip)\(portSuffix)"
         ])
     }
 
