@@ -1,4 +1,6 @@
 import SwiftUI
+import PhotosUI
+import UniformTypeIdentifiers
 #if canImport(LanvanServerCore)
 import LanvanServerCore
 #endif
@@ -12,8 +14,12 @@ struct DashboardView: View {
 
     @State private var showSettings = false
     @State private var showWebPortal = false
+    @State private var showStorageManager = false
+    @State private var showFileImporter = false
+    @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var storageBytes: Int64 = 0
     @State private var alertMessage: String?
+    @State private var importStatusMessage: String?
 
     private var isRunning: Bool { server.lifecycleState == .running }
     private var isBusy: Bool { server.lifecycleState == .starting || server.lifecycleState == .stopping }
@@ -31,6 +37,7 @@ struct DashboardView: View {
                     if isRunning {
                         connectionCard
                     }
+                    quickImportCard
                     storageCard
                     backgroundNoticeCard
                 }
@@ -58,6 +65,20 @@ struct DashboardView: View {
                 if let localURL = URL(string: "http://127.0.0.1:\(server.boundPort)/") {
                     OptionalWebPortalView(url: localURL)
                 }
+            }
+            .sheet(isPresented: $showStorageManager) {
+                StorageManagementView(server: server, onRefresh: refreshStorageUsage)
+            }
+            .fileImporter(
+                isPresented: $showFileImporter,
+                allowedContentTypes: [.item],
+                allowsMultipleSelection: true
+            ) { result in
+                handleImportedDocuments(result)
+            }
+            .onChange(of: selectedPhotoItems) { newItems in
+                guard !newItems.isEmpty else { return }
+                handleSelectedPhotos(newItems)
             }
             .alert("Server Notice", isPresented: Binding(
                 get: { alertMessage != nil },
@@ -163,6 +184,43 @@ struct DashboardView: View {
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
+    private var quickImportCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("SHARE FROM IPHONE")
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(.secondary)
+
+            HStack(spacing: 12) {
+                Button {
+                    showFileImporter = true
+                } label: {
+                    Label("Add Files", systemImage: "folder.badge.plus")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+
+                PhotosPicker(
+                    selection: $selectedPhotoItems,
+                    maxSelectionCount: 20,
+                    matching: .any(of: [.images, .videos])
+                ) {
+                    Label("Add Photos", systemImage: "photo.on.rectangle.angled")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+            }
+
+            if let importStatusMessage {
+                Text(importStatusMessage)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding()
+        .background(Color(.secondarySystemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
     private var storageCard: some View {
         HStack {
             VStack(alignment: .leading, spacing: 4) {
@@ -173,8 +231,8 @@ struct DashboardView: View {
                     .font(.headline)
             }
             Spacer()
-            Button("Refresh") {
-                refreshStorageUsage()
+            Button("Manage") {
+                showStorageManager = true
             }
             .buttonStyle(.bordered)
         }
@@ -232,5 +290,93 @@ struct DashboardView: View {
     private func clearStorage() {
         try? server.storagePaths.clearAllData()
         refreshStorageUsage()
+    }
+
+    private func handleImportedDocuments(_ result: Result<[URL], Error>) {
+        switch result {
+        case .failure(let error):
+            importStatusMessage = "File import failed: \(error.localizedDescription)"
+        case .success(let urls):
+            guard !urls.isEmpty else { return }
+            Task.detached(priority: .userInitiated) {
+                try? server.storagePaths.ensureDirectoriesExist()
+                var addedNames: [String] = []
+                for url in urls {
+                    let accessed = url.startAccessingSecurityScopedResource()
+                    defer {
+                        if accessed { url.stopAccessingSecurityScopedResource() }
+                    }
+                    let safeName = FileService.sanitizeFilename(url.lastPathComponent)
+                    let finalName = safeName.isEmpty ? "imported_\(Int(Date().timeIntervalSince1970))" : safeName
+                    let staging = server.storagePaths.tempChunksDir.appendingPathComponent("imp_\(UUID().uuidString)_\(finalName)")
+                    do {
+                        try FileManager.default.copyItem(at: url, to: staging)
+                        let (ok, _) = server.versionStore.createVersionTransaction(
+                            targetDir: "",
+                            filename: finalName,
+                            incomingFileURL: staging,
+                            uploadedBy: "ios_picker",
+                            changeType: "uploaded",
+                            mimeType: Router.mimeType(for: URL(fileURLWithPath: finalName).pathExtension)
+                        )
+                        if ok {
+                            addedNames.append(finalName)
+                        } else {
+                            try? FileManager.default.removeItem(at: staging)
+                        }
+                    } catch {
+                        try? FileManager.default.removeItem(at: staging)
+                    }
+                }
+                if !addedNames.isEmpty {
+                    server.webSocketHub.notifyFileListUpdated(files: addedNames)
+                    server.webSocketHub.broadcastFileEvent(action: "upload", targetDir: "", path: addedNames.joined(separator: ", "))
+                }
+                await MainActor.run {
+                    importStatusMessage = addedNames.isEmpty ? "No files imported." : "Added \(addedNames.count) file(s) to Lanvan."
+                    refreshStorageUsage()
+                }
+            }
+        }
+    }
+
+    private func handleSelectedPhotos(_ items: [PhotosPickerItem]) {
+        Task.detached(priority: .userInitiated) {
+            try? server.storagePaths.ensureDirectoriesExist()
+            var addedNames: [String] = []
+            for (idx, item) in items.enumerated() {
+                do {
+                    guard let data = try await item.loadTransferable(type: Data.self) else { continue }
+                    let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
+                    let name = "photo_\(Int(Date().timeIntervalSince1970))_\(idx + 1).\(ext)"
+                    let staging = server.storagePaths.tempChunksDir.appendingPathComponent("photo_\(UUID().uuidString).\(ext)")
+                    try data.write(to: staging, options: .atomic)
+                    let (ok, _) = server.versionStore.createVersionTransaction(
+                        targetDir: "",
+                        filename: name,
+                        incomingFileURL: staging,
+                        uploadedBy: "ios_photos",
+                        changeType: "uploaded",
+                        mimeType: Router.mimeType(for: ext)
+                    )
+                    if ok {
+                        addedNames.append(name)
+                    } else {
+                        try? FileManager.default.removeItem(at: staging)
+                    }
+                } catch {
+                    continue
+                }
+            }
+            if !addedNames.isEmpty {
+                server.webSocketHub.notifyFileListUpdated(files: addedNames)
+                server.webSocketHub.broadcastFileEvent(action: "upload", targetDir: "", path: addedNames.joined(separator: ", "))
+            }
+            await MainActor.run {
+                selectedPhotoItems = []
+                importStatusMessage = addedNames.isEmpty ? "No photos imported." : "Added \(addedNames.count) photo(s)/video(s) to Lanvan."
+                refreshStorageUsage()
+            }
+        }
     }
 }
