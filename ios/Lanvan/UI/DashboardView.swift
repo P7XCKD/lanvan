@@ -27,7 +27,7 @@ struct DashboardView: View {
     @ObservedObject var server: LanvanHTTPServer
     @ObservedObject var networkMonitor: NetworkMonitor
 
-    @AppStorage("lanvan_port") private var portText = "5000"
+    @AppStorage("lanvan_use_https") private var useHTTPS = false
     @AppStorage("lanvan_auto_clear") private var autoClearOnStop = false
 
     @State private var showSettings = false
@@ -79,10 +79,9 @@ struct DashboardView: View {
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showSettings) {
             SettingsView(
-                portText: $portText,
+                useHTTPS: $useHTTPS,
                 autoClearOnStop: $autoClearOnStop,
-                isServerRunning: isRunning || isBusy,
-                onClearStorage: clearStorage
+                isServerRunning: isRunning || isBusy
             )
             .preferredColorScheme(.dark)
         }
@@ -93,8 +92,12 @@ struct DashboardView: View {
             }
         }
         .sheet(isPresented: $showStorageManager) {
-            StorageManagementView(server: server, onRefresh: refreshStorageUsage)
-                .preferredColorScheme(.dark)
+            StorageManagementView(
+                server: server,
+                autoClearOnStop: $autoClearOnStop,
+                onRefresh: refreshStorageUsage
+            )
+            .preferredColorScheme(.dark)
         }
         .fileImporter(
             isPresented: $showFileImporter,
@@ -460,7 +463,7 @@ struct DashboardView: View {
                 .tracking(0.8)
                 .foregroundStyle(LanvanTheme.primaryBlue)
 
-            Text(ByteCountFormatter.string(fromByteCount: storageBytes, countStyle: .file))
+            Text(storageBytes == 0 ? "0.00 MB" : ByteCountFormatter.string(fromByteCount: storageBytes, countStyle: .file))
                 .font(.system(size: 20, weight: .bold))
                 .foregroundStyle(LanvanTheme.textSecondary)
 
@@ -535,10 +538,8 @@ struct DashboardView: View {
                     clearStorage()
                 }
             } else {
-                let parsedPort = Int(portText) ?? 5000
-                let validPort = (1024...65535).contains(parsedPort) ? parsedPort : 5000
                 do {
-                    try await server.start(port: validPort, enableBonjour: true)
+                    try await server.start(port: 5000, enableBonjour: true)
                 } catch {
                     alertMessage = error.localizedDescription
                 }
