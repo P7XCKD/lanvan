@@ -17,7 +17,6 @@ struct SettingsView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
-    @State private var showProtocolNotice = false
 
     var body: some View {
         ZStack {
@@ -62,11 +61,10 @@ struct SettingsView: View {
 
                         protocolOptionCard(
                             title: "HTTPS",
-                            subtitle: "Encrypted local connection (HTTP fallback active on iOS)",
+                            subtitle: "Encrypted local connection (self-signed cert)",
                             selected: useHTTPS
                         ) {
                             useHTTPS = true
-                            showProtocolNotice = true
                         }
 
                         if isServerRunning {
@@ -153,11 +151,6 @@ struct SettingsView: View {
             }
         }
         .preferredColorScheme(.dark)
-        .alert("HTTPS on iOS", isPresented: $showProtocolNotice) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text("TLS certificate serving is not yet bundled in the unsigned iOS build; Lanvan will continue serving over local HTTP on port 5000.")
-        }
     }
 
     private func protocolOptionCard(

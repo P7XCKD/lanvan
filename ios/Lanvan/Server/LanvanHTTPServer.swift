@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import Security
 import NIOCore
 import NIOHTTP1
 import NIOWebSocket
@@ -34,6 +35,7 @@ public enum LanvanServerError: Error, LocalizedError {
 public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
     @Published public private(set) var lifecycleState: ServerLifecycleState = .stopped
     @Published public private(set) var boundPort: Int = 5000
+    @Published public private(set) var isHTTPS: Bool = false
     @Published public private(set) var lastError: String?
     @Published public private(set) var generation: Int = 0
 
@@ -69,7 +71,7 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
         self.clipboardStore = ClipboardStore(storagePaths: storagePaths, webSocketHub: wsHub)
     }
 
-    public func start(port: Int = 5000, enableBonjour: Bool = true) async throws {
+    public func start(port: Int = 5000, useTLS: Bool = false, enableBonjour: Bool = true) async throws {
         try storagePaths.ensureDirectoriesExist()
         _ = networkMonitor.refreshNow()
         ioQueue.async { [versionStore] in
@@ -79,8 +81,22 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
         let alreadyRunning = stateQueue.sync { lifecycleState == .running || lifecycleState == .starting }
         if alreadyRunning { return }
 
+        var resolvedTLSOptions: NWProtocolTLS.Options?
+        if useTLS {
+            guard let opts = Self.loadTLSOptions() else {
+                let err = LanvanServerError.startupFailed("TLS certificate (lanvan.p12) could not be loaded from app bundle.")
+                await MainActor.run {
+                    self.lifecycleState = .error
+                    self.lastError = err.localizedDescription
+                }
+                throw err
+            }
+            resolvedTLSOptions = opts
+        }
+
         await MainActor.run {
             self.lifecycleState = .starting
+            self.isHTTPS = useTLS
             self.lastError = nil
             self.generation += 1
         }
@@ -96,13 +112,18 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
             clipboardStore: clipboardStore,
             portProvider: { [weak self] in self?.boundPort ?? port },
             generationProvider: { [weak self] in self?.generation ?? 1 },
+            isTLSProvider: { [weak self] in self?.isHTTPS ?? useTLS },
             networkProvider: { [weak self] in self?.networkMonitor.refreshNow() ?? LanNetworkState(available: false, ipAddress: nil, interfaceName: nil, transport: "NONE", reason: "UNKNOWN") }
         )
 
         let sharedIOQueue = self.ioQueue
         let tempDir = self.storagePaths.tempChunksDir
         let wsHub = self.webSocketHub
-        let bootstrap = NIOTSListenerBootstrap(group: group)
+        var bootstrap = NIOTSListenerBootstrap(group: group)
+        if let resolvedTLSOptions {
+            bootstrap = bootstrap.tlsOptions(resolvedTLSOptions)
+        }
+        bootstrap = bootstrap
             .childChannelInitializer { channel in
                 let httpHandler = HTTPServerHandler(router: router, tempChunksDir: tempDir, ioQueue: sharedIOQueue)
                 let upgrader = wsHub.makeServerUpgrader { upgradedChannel in
@@ -131,7 +152,8 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
                 self.boundPort = actualPort
                 self.lifecycleState = .running
                 if enableBonjour {
-                    let service = NetService(domain: "local.", type: "_http._tcp.", name: "Lanvan", port: Int32(actualPort))
+                    let serviceType = useTLS ? "_https._tcp." : "_http._tcp."
+                    let service = NetService(domain: "local.", type: serviceType, name: "Lanvan", port: Int32(actualPort))
                     service.publish()
                     self.bonjourService = service
                 }
@@ -172,6 +194,33 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
         await MainActor.run {
             self.lifecycleState = .stopped
         }
+    }
+
+    private static func loadTLSOptions() -> NWProtocolTLS.Options? {
+        guard let p12URL = Bundle.main.url(forResource: "lanvan", withExtension: "p12")
+                ?? Bundle(for: LanvanHTTPServer.self).url(forResource: "lanvan", withExtension: "p12"),
+              let p12Data = try? Data(contentsOf: p12URL) else {
+            return nil
+        }
+
+        let options: [String: Any] = [kSecImportExportPassphrase as String: "lanvan"]
+        var rawItems: CFArray?
+        let status = SecPKCS12Import(p12Data as CFData, options as CFDictionary, &rawItems)
+        guard status == errSecSuccess,
+              let items = rawItems as? [[String: Any]],
+              let first = items.first,
+              let identityObj = first[kSecImportItemIdentity as String] else {
+            return nil
+        }
+
+        let secIdentity = identityObj as! SecIdentity
+        guard let nwIdentity = sec_identity_create(secIdentity) else {
+            return nil
+        }
+
+        let tlsOptions = NWProtocolTLS.Options()
+        sec_protocol_options_set_local_identity(tlsOptions.securityProtocolOptions, nwIdentity)
+        return tlsOptions
     }
 
     private static func mapBindError(_ error: Error, port: Int) -> LanvanServerError {

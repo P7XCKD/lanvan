@@ -36,6 +36,7 @@ public final class Router: @unchecked Sendable {
     private let startTime: Date
     private let portProvider: () -> Int
     private let generationProvider: () -> Int
+    private let isTLSProvider: () -> Bool
     private let networkProvider: () -> LanNetworkState
 
     public init(
@@ -48,6 +49,7 @@ public final class Router: @unchecked Sendable {
         startTime: Date = Date(),
         portProvider: @escaping () -> Int,
         generationProvider: @escaping () -> Int,
+        isTLSProvider: @escaping () -> Bool = { false },
         networkProvider: @escaping () -> LanNetworkState
     ) {
         self.storagePaths = storagePaths
@@ -60,6 +62,7 @@ public final class Router: @unchecked Sendable {
         self.startTime = startTime
         self.portProvider = portProvider
         self.generationProvider = generationProvider
+        self.isTLSProvider = isTLSProvider
         self.networkProvider = networkProvider
     }
 
@@ -98,7 +101,8 @@ public final class Router: @unchecked Sendable {
             case "/api/aes-config":
                 return serveAESConfig()
             case "/api/certificate-status":
-                return jsonResponse(["status": "success", "https_enabled": false, "has_certificate": false])
+                let tls = isTLSProvider()
+                return jsonResponse(["status": "success", "https_enabled": tls, "has_certificate": true])
             case "/api/logs":
                 return jsonResponse(["status": "success", "logs": []])
             case "/api/task-stats":
@@ -574,7 +578,8 @@ public final class Router: @unchecked Sendable {
         let isIOSClient = ua.contains("iphone") || ua.contains("ipad") || ua.contains("ipod")
         let isSafari = ua.contains("safari") && !ua.contains("chrome") && !ua.contains("crios")
         let lanHost = net.ipAddress ?? "127.0.0.1"
-        let baseURL = "http://\(lanHost):\(port)"
+        let scheme = isTLSProvider() ? "https" : "http"
+        let baseURL = "\(scheme)://\(lanHost):\(port)"
         let resourcesReady = Date().timeIntervalSince(startTime) > 1.0
 
         let payload: [String: Any] = [
@@ -594,7 +599,7 @@ public final class Router: @unchecked Sendable {
             "duplicate_logger_handlers": 1,
             "server_generation": gen,
             "server_info": [
-                "protocol": "http",
+                "protocol": scheme,
                 "host": lanHost,
                 "port": port,
                 "version": "1.1.5",
@@ -630,11 +635,15 @@ public final class Router: @unchecked Sendable {
         let net = networkProvider()
         let port = portProvider()
         let gen = generationProvider()
+        let tls = isTLSProvider()
+        let scheme = tls ? "https" : "http"
+        let defaultPort = tls ? 443 : 80
         let ip = net.ipAddress ?? "127.0.0.1"
-        let portSuffix = (port == 80) ? "" : ":\(port)"
-        let baseURL = "http://\(ip)\(portSuffix)"
+        let portSuffix = (port == defaultPort) ? "" : ":\(port)"
+        let baseURL = "\(scheme)://\(ip)\(portSuffix)"
         let rawHost = ProcessInfo.processInfo.hostName
-        let mdnsURL = "http://lanvan.local\(portSuffix)"
+        let mdnsHost = rawHost.lowercased().hasSuffix(".local") ? rawHost : "\(rawHost).local"
+        let mdnsURL = "\(scheme)://\(mdnsHost)\(portSuffix)"
 
         return jsonResponse([
             "status": "success",
@@ -652,7 +661,7 @@ public final class Router: @unchecked Sendable {
                 "ip_url": baseURL
             ],
             "hybrid_url": baseURL,
-            "protocol": "http",
+            "protocol": scheme,
             "port": port,
             "platform": "ios",
             "server_generation": gen,
@@ -678,17 +687,22 @@ public final class Router: @unchecked Sendable {
     private func serveMDNSInfo() -> RouteResponse {
         let net = networkProvider()
         let port = portProvider()
+        let tls = isTLSProvider()
+        let scheme = tls ? "https" : "http"
+        let defaultPort = tls ? 443 : 80
         let ip = net.ipAddress ?? "127.0.0.1"
-        let portSuffix = (port == 80) ? "" : ":\(port)"
-        let mdnsURL = "http://lanvan.local\(portSuffix)"
+        let portSuffix = (port == defaultPort) ? "" : ":\(port)"
+        let rawHost = ProcessInfo.processInfo.hostName
+        let mdnsHost = rawHost.lowercased().hasSuffix(".local") ? rawHost : "\(rawHost).local"
+        let mdnsURL = "\(scheme)://\(mdnsHost)\(portSuffix)"
         return jsonResponse([
             "status": net.available ? "active" : "inactive",
             "mdns_active": net.available,
             "service_name": "Lanvan",
-            "hostname": "lanvan.local",
+            "hostname": mdnsHost,
             "url": mdnsURL,
             "mdns_url": mdnsURL,
-            "ip_url": "http://\(ip)\(portSuffix)"
+            "ip_url": "\(scheme)://\(ip)\(portSuffix)"
         ])
     }
 
@@ -696,7 +710,8 @@ public final class Router: @unchecked Sendable {
         let net = networkProvider()
         let port = portProvider()
         let gen = generationProvider()
-        let defaultURL = "http://\(net.ipAddress ?? "127.0.0.1"):\(port)"
+        let scheme = isTLSProvider() ? "https" : "http"
+        let defaultURL = "\(scheme)://\(net.ipAddress ?? "127.0.0.1"):\(port)"
         let text = (query["text"]?.isEmpty == false) ? query["text"]! : defaultURL
         let requestedSize = min(max(Int(query["size"] ?? "") ?? 200, 64), 1024)
 

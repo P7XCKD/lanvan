@@ -44,8 +44,14 @@ struct DashboardView: View {
     private var isBusy: Bool { server.lifecycleState == .starting || server.lifecycleState == .stopping }
 
     private var lanURLString: String {
+        let scheme = server.isHTTPS ? "https" : "http"
         let host = networkMonitor.state.ipAddress ?? "127.0.0.1"
-        return "http://\(host):\(server.boundPort)"
+        return "\(scheme)://\(host):\(server.boundPort)"
+    }
+
+    private var localPortalURL: URL? {
+        let scheme = server.isHTTPS ? "https" : "http"
+        return URL(string: "\(scheme)://127.0.0.1:\(server.boundPort)/")
     }
 
     var body: some View {
@@ -86,7 +92,7 @@ struct DashboardView: View {
             .preferredColorScheme(.dark)
         }
         .sheet(isPresented: $showWebPortal) {
-            if let localURL = URL(string: "http://127.0.0.1:\(server.boundPort)/") {
+            if let localURL = localPortalURL {
                 OptionalWebPortalView(url: localURL)
                     .preferredColorScheme(.dark)
             }
@@ -539,7 +545,7 @@ struct DashboardView: View {
                 }
             } else {
                 do {
-                    try await server.start(port: 5000, enableBonjour: true)
+                    try await server.start(port: 5000, useTLS: useHTTPS, enableBonjour: true)
                 } catch {
                     alertMessage = error.localizedDescription
                 }
