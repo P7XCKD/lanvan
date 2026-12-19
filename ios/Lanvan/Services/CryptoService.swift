@@ -217,30 +217,34 @@ public enum CryptoService {
         defer { CCCryptorRelease(cryptorRef) }
 
         var outBuffer = Data(count: streamChunkSize + kCCBlockSizeAES128)
-        while true {
-            guard let chunk = try inHandle.read(upToCount: streamChunkSize), !chunk.isEmpty else {
-                break
-            }
-            let maxOut = CCCryptorGetOutputLength(cryptorRef, chunk.count, false)
-            if outBuffer.count < maxOut {
-                outBuffer.count = maxOut
-            }
-            var moved: size_t = 0
-            let updateStatus = outBuffer.withUnsafeMutableBytes { outBuf in
-                chunk.withUnsafeBytes { inBuf in
-                    CCCryptorUpdate(
-                        cryptorRef,
-                        inBuf.baseAddress, chunk.count,
-                        outBuf.baseAddress, outBuf.count,
-                        &moved
-                    )
+        var keepReading = true
+        while keepReading {
+            try autoreleasepool {
+                guard let chunk = try inHandle.read(upToCount: streamChunkSize), !chunk.isEmpty else {
+                    keepReading = false
+                    return
                 }
-            }
-            guard updateStatus == kCCSuccess else {
-                throw CryptoServiceError.cipherFailed(updateStatus)
-            }
-            if moved > 0 {
-                try outHandle.write(contentsOf: outBuffer.prefix(moved))
+                let maxOut = CCCryptorGetOutputLength(cryptorRef, chunk.count, false)
+                if outBuffer.count < maxOut {
+                    outBuffer.count = maxOut
+                }
+                var moved: size_t = 0
+                let updateStatus = outBuffer.withUnsafeMutableBytes { outBuf in
+                    chunk.withUnsafeBytes { inBuf in
+                        CCCryptorUpdate(
+                            cryptorRef,
+                            inBuf.baseAddress, chunk.count,
+                            outBuf.baseAddress, outBuf.count,
+                            &moved
+                        )
+                    }
+                }
+                guard updateStatus == kCCSuccess else {
+                    throw CryptoServiceError.cipherFailed(updateStatus)
+                }
+                if moved > 0 {
+                    try outHandle.write(contentsOf: outBuffer.prefix(moved))
+                }
             }
         }
 

@@ -604,7 +604,8 @@ struct DashboardView: View {
     }
 
     private func clearStorage() {
-        try? server.storagePaths.clearAllData()
+        _ = server.fileService.clearAll()
+        _ = server.clipboardStore.clearAll()
         refreshStorageUsage()
     }
 
