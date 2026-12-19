@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 public struct UploadManifest: Codable, Sendable {
     public var file_id: String
@@ -349,15 +350,29 @@ public final class UploadAssembler: @unchecked Sendable {
             ])
         }
 
-        // Verify all parts 1...totalParts exist on disk
+        // Verify all parts 1...totalParts exist on disk and sum total size
         var partURLs: [URL] = []
+        var totalPartBytes: Int64 = 0
         for p in 1...totalParts {
             let partURL = storagePaths.tempChunksDir.appendingPathComponent("\(resolved.chunkPrefix).part\(p)")
             guard fm.fileExists(atPath: partURL.path) else {
+                DiagnosticLogger.shared.log("UPLOAD", "Finalize failed: missing chunk \(p) for \(resolved.relativePath)")
                 return FileOperationResult(statusCode: 400, payload: ["status": "error", "msg": "Missing chunk \(p)"])
             }
+            totalPartBytes += VersionStore.fileSize(partURL)
             partURLs.append(partURL)
         }
+
+        if let freeBytes = storagePaths.freeDiskSpaceBytes(),
+           freeBytes < totalPartBytes + 10 * 1024 * 1024 {
+            DiagnosticLogger.shared.log("UPLOAD", "Insufficient free space for \(resolved.relativePath): need \(totalPartBytes), free \(freeBytes)")
+            return FileOperationResult(statusCode: 507, payload: [
+                "status": "error",
+                "msg": "Insufficient device storage to assemble file (need \(totalPartBytes / (1024 * 1024)) MB free)"
+            ])
+        }
+
+        DiagnosticLogger.shared.log("UPLOAD", "Assembling \(resolved.relativePath) (\(totalParts) parts, \(totalPartBytes) bytes)")
 
         try? fm.createDirectory(at: resolved.targetDirectory, withIntermediateDirectories: true)
         let stagingURL = resolved.targetDirectory.appendingPathComponent("\(resolved.filename).chunk.tmp")
@@ -365,6 +380,8 @@ public final class UploadAssembler: @unchecked Sendable {
             try? fm.removeItem(at: stagingURL)
         }
 
+        var hasher = SHA256()
+        var assembledBytes: Int64 = 0
         do {
             fm.createFile(atPath: stagingURL.path, contents: nil)
             let outHandle = try FileHandle(forWritingTo: stagingURL)
@@ -373,39 +390,46 @@ public final class UploadAssembler: @unchecked Sendable {
             for partURL in partURLs {
                 let inHandle = try FileHandle(forReadingFrom: partURL)
                 defer { try? inHandle.close() }
-                while true {
-                    guard let buf = try inHandle.read(upToCount: 512 * 1024), !buf.isEmpty else { break }
-                    try outHandle.write(contentsOf: buf)
+                var keepReading = true
+                while keepReading {
+                    try autoreleasepool {
+                        if let buf = try inHandle.read(upToCount: 512 * 1024), !buf.isEmpty {
+                            try outHandle.write(contentsOf: buf)
+                            hasher.update(data: buf)
+                            assembledBytes += Int64(buf.count)
+                        } else {
+                            keepReading = false
+                        }
+                    }
                 }
             }
         } catch {
             try? fm.removeItem(at: stagingURL)
+            DiagnosticLogger.shared.log("UPLOAD", "File assembly failed for \(resolved.relativePath): \(error.localizedDescription)")
             return FileOperationResult(statusCode: 500, payload: ["status": "error", "msg": "File assembly failed: \(error.localizedDescription)"])
         }
 
         // Verify expected_size and expected_sha256 before committing
-        let attrs = try? fm.attributesOfItem(atPath: stagingURL.path)
-        let actualSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        let actualSize = assembledBytes
         if let expectedSize, expectedSize > 0, actualSize != expectedSize {
             try? fm.removeItem(at: stagingURL)
+            DiagnosticLogger.shared.log("UPLOAD", "Size mismatch for \(resolved.relativePath): expected \(expectedSize), got \(actualSize)")
             return FileOperationResult(statusCode: 400, payload: [
                 "status": "error",
                 "msg": "Transfer integrity check failed: expected \(expectedSize) bytes, got \(actualSize) bytes"
             ])
         }
 
-        var actualSHA256 = ""
+        let actualSHA256 = hasher.finalize().map { String(format: "%02x", $0) }.joined()
         if let expectedSHA256, !expectedSHA256.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            actualSHA256 = VersionStore.computeSHA256(fileURL: stagingURL)
             if actualSHA256.lowercased() != expectedSHA256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
                 try? fm.removeItem(at: stagingURL)
+                DiagnosticLogger.shared.log("UPLOAD", "SHA-256 mismatch for \(resolved.relativePath)")
                 return FileOperationResult(statusCode: 400, payload: [
                     "status": "error",
                     "msg": "Transfer integrity check failed: SHA-256 checksum mismatch"
                 ])
             }
-        } else {
-            actualSHA256 = VersionStore.computeSHA256(fileURL: stagingURL)
         }
 
         let parentRel = resolved.relativePath.contains("/")
@@ -417,14 +441,18 @@ public final class UploadAssembler: @unchecked Sendable {
             incomingFileURL: stagingURL,
             uploadedBy: "chunk_assembly",
             changeType: "uploaded",
-            mimeType: Router.mimeType(for: URL(fileURLWithPath: resolved.filename).pathExtension)
+            mimeType: Router.mimeType(for: URL(fileURLWithPath: resolved.filename).pathExtension),
+            precomputedHash: actualSHA256
         )
 
         guard committed else {
             try? fm.removeItem(at: stagingURL)
+            DiagnosticLogger.shared.log("UPLOAD", "Failed to commit assembled file \(resolved.relativePath)")
             webSocketHub?.failUpload(uploadId: resolved.relativePath, message: "Failed to commit assembled file")
             return FileOperationResult(statusCode: 500, payload: ["status": "error", "msg": "Failed to commit assembled file"])
         }
+
+        DiagnosticLogger.shared.log("UPLOAD", "Finalized \(resolved.relativePath) (\(actualSize) bytes)")
 
         // Clean up temp chunks & manifest ONLY AFTER atomic commit succeeds
         for partURL in partURLs {
@@ -616,6 +644,26 @@ public final class UploadAssembler: @unchecked Sendable {
                     removed += 1
                 }
             }
+        }
+        return removed
+    }
+
+    /// Removes leftover `*.chunk.tmp` staging files in `uploadsDir` from crashed/interrupted assembly runs.
+    @discardableResult
+    public func cleanupOrphanedStagingFiles() -> Int {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(at: storagePaths.uploadsDir, includingPropertiesForKeys: [.isRegularFileKey]) else {
+            return 0
+        }
+        var removed = 0
+        for case let fileURL as URL in enumerator {
+            if fileURL.lastPathComponent.hasSuffix(".chunk.tmp") {
+                try? fm.removeItem(at: fileURL)
+                removed += 1
+            }
+        }
+        if removed > 0 {
+            DiagnosticLogger.shared.log("STORAGE", "Removed \(removed) orphaned .chunk.tmp file(s)")
         }
         return removed
     }

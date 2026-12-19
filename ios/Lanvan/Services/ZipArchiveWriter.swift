@@ -69,15 +69,24 @@ public enum ZipArchiveWriter {
 
             let inHandle = try FileHandle(forReadingFrom: entry.sourceURL)
             defer { try? inHandle.close() }
-            while true {
-                guard let chunk = try inHandle.read(upToCount: 512 * 1024), !chunk.isEmpty else { break }
-                try outHandle.write(contentsOf: chunk)
-                currentOffset += UInt64(chunk.count)
+            var keepReading = true
+            while keepReading {
+                try autoreleasepool {
+                    if let chunk = try inHandle.read(upToCount: 512 * 1024), !chunk.isEmpty {
+                        try outHandle.write(contentsOf: chunk)
+                        currentOffset += UInt64(chunk.count)
+                    } else {
+                        keepReading = false
+                    }
+                }
             }
 
             centralRecords.append(CentralRecord(nameData: nameData, crc32: crc, size: fileSize, localHeaderOffset: localOffset))
         }
 
+        guard currentOffset <= UInt64(UInt32.max) else {
+            throw ZipError.fileTooLargeForStandardZip("Combined archive")
+        }
         let centralDirOffset = UInt32(currentOffset)
         var centralDirSize: UInt32 = 0
 
@@ -132,11 +141,17 @@ public enum ZipArchiveWriter {
         let handle = try FileHandle(forReadingFrom: fileURL)
         defer { try? handle.close() }
         var crc: UInt32 = 0xFFFFFFFF
-        while true {
-            guard let chunk = try handle.read(upToCount: 512 * 1024), !chunk.isEmpty else { break }
-            for byte in chunk {
-                let idx = Int((crc ^ UInt32(byte)) & 0xFF)
-                crc = crcTable[idx] ^ (crc >> 8)
+        var keepReading = true
+        while keepReading {
+            autoreleasepool {
+                if let chunk = try? handle.read(upToCount: 512 * 1024), !chunk.isEmpty {
+                    for byte in chunk {
+                        let idx = Int((crc ^ UInt32(byte)) & 0xFF)
+                        crc = crcTable[idx] ^ (crc >> 8)
+                    }
+                } else {
+                    keepReading = false
+                }
             }
         }
         return crc ^ 0xFFFFFFFF

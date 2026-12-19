@@ -126,7 +126,9 @@ final class HTTPServerHandler: ChannelInboundHandler, RemovableChannelHandler {
 
                     guard self.streamParseError == nil else { return }
                     do {
-                        try parser.feed(chunk)
+                        try autoreleasepool {
+                            try parser.feed(chunk)
+                        }
                     } catch {
                         self.streamParseError = error
                         parser.cleanupTempFiles()
@@ -412,10 +414,16 @@ final class HTTPServerHandler: ChannelInboundHandler, RemovableChannelHandler {
         let toRead = Int(min(Int64(streamChunkSize), remaining))
         ioQueue.async { [weak self] in
             guard let self else { return }
-            let chunkData: Data?
-            do {
-                chunkData = try handle.read(upToCount: toRead)
-            } catch {
+            var chunkData: Data?
+            var readFailed = false
+            autoreleasepool {
+                do {
+                    chunkData = try handle.read(upToCount: toRead)
+                } catch {
+                    readFailed = true
+                }
+            }
+            if readFailed {
                 context.eventLoop.execute {
                     self.cleanupResources()
                     context.close(promise: nil)

@@ -170,7 +170,8 @@ public final class VersionStore: @unchecked Sendable {
         uploadedBy: String = "local",
         changeType: String = "uploaded",
         restoredFrom: Int? = nil,
-        mimeType: String? = nil
+        mimeType: String? = nil,
+        precomputedHash: String? = nil
     ) -> (Bool, LogicalFileRecord?) {
         lock.lock()
         defer { lock.unlock() }
@@ -187,7 +188,7 @@ public final class VersionStore: @unchecked Sendable {
 
         let timestampISO = Self.isoTimestamp(Date())
         let incomingSize = Self.fileSize(incomingFileURL)
-        let incomingHash = Self.computeSHA256(fileURL: incomingFileURL)
+        let incomingHash = (precomputedHash?.isEmpty == false) ? precomputedHash! : Self.computeSHA256(fileURL: incomingFileURL)
 
         if var existingLF = meta.logicalFiles.values.first(where: { $0.folder == cleanDir && $0.displayName == filename }) {
             let lfId = existingLF.id
@@ -559,9 +560,15 @@ public final class VersionStore: @unchecked Sendable {
         guard let handle = try? FileHandle(forReadingFrom: fileURL) else { return "" }
         defer { try? handle.close() }
         var hasher = SHA256()
-        while true {
-            guard let chunk = try? handle.read(upToCount: 65536), !chunk.isEmpty else { break }
-            hasher.update(data: chunk)
+        var keepReading = true
+        while keepReading {
+            autoreleasepool {
+                if let chunk = try? handle.read(upToCount: 256 * 1024), !chunk.isEmpty {
+                    hasher.update(data: chunk)
+                } else {
+                    keepReading = false
+                }
+            }
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }

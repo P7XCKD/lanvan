@@ -1,6 +1,9 @@
 import SwiftUI
 import UIKit
 import MessageUI
+#if canImport(LanvanServerCore)
+import LanvanServerCore
+#endif
 
 private enum SettingsTheme {
     static let bgSurface = Color(red: 0x12 / 255, green: 0x13 / 255, blue: 0x16 / 255)
@@ -13,6 +16,8 @@ private enum SettingsTheme {
 }
 
 struct SettingsView: View {
+    @ObservedObject var server: LanvanHTTPServer
+    @ObservedObject var networkMonitor: NetworkMonitor
     @Binding var useHTTPS: Bool
     @Binding var autoClearOnStop: Bool
     @Binding var keepAliveBackground: Bool
@@ -187,8 +192,13 @@ struct SettingsView: View {
         }
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showFeedbackSheet) {
-            SendFeedbackView(isServerRunning: isServerRunning, useHTTPS: useHTTPS)
-                .preferredColorScheme(.dark)
+            SendFeedbackView(
+                server: server,
+                networkMonitor: networkMonitor,
+                isServerRunning: isServerRunning,
+                useHTTPS: useHTTPS
+            )
+            .preferredColorScheme(.dark)
         }
     }
 
@@ -234,6 +244,8 @@ private struct PreparedFeedbackPayload: Identifiable {
 }
 
 private struct SendFeedbackView: View {
+    @ObservedObject var server: LanvanHTTPServer
+    @ObservedObject var networkMonitor: NetworkMonitor
     let isServerRunning: Bool
     let useHTTPS: Bool
 
@@ -345,17 +357,37 @@ private struct SendFeedbackView: View {
         var attachmentURL: URL?
 
         if includeDiagnostics {
+            let paths = server.storagePaths
+            let net = networkMonitor.refreshNow()
+            let uploadsSize = paths.directoryBytes(paths.uploadsDir)
+            let versionsSize = paths.directoryBytes(paths.versionsDir)
+            let tempSize = paths.directoryBytes(paths.tempChunksDir)
+            let clipSize = paths.directoryBytes(paths.clipboardDir)
+            let freeDisk = paths.freeDiskSpaceBytes().map {
+                ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)
+            } ?? "Unknown"
+            let wsStats = server.webSocketHub.connectionStats()
+            let logs = DiagnosticLogger.shared.recentLines(limit: 60)
+            let logText = logs.isEmpty ? "(no logs recorded yet)" : logs.joined(separator: "\n")
+
             let report = """
             Lanvan iOS Diagnostic Report
             Generated: \(ISO8601DateFormatter().string(from: Date()))
             Platform: iOS (\(UIDevice.current.systemVersion))
             Device: \(UIDevice.current.model)
             Lanvan version: \(appVersion)
-            Server running: \(isServerRunning ? "Yes" : "No")
-            Protocol: \(useHTTPS ? "HTTPS" : "HTTP")
-            Port: 5000
+            Server state: \(server.lifecycleState.rawValue) (running=\(isServerRunning ? "Yes" : "No"))
+            Protocol: \(useHTTPS ? "HTTPS" : "HTTP") | Port: \(server.boundPort)
+            Last server error: \(server.lastError ?? "None")
+            Network: transport=\(net.transport), ip=\(net.ipAddress ?? "nil"), iface=\(net.interfaceName ?? "nil"), reason=\(net.reason)
+            Storage: uploads=\(ByteCountFormatter.string(fromByteCount: uploadsSize, countStyle: .file)), versions=\(ByteCountFormatter.string(fromByteCount: versionsSize, countStyle: .file)), temp_chunks=\(ByteCountFormatter.string(fromByteCount: tempSize, countStyle: .file)), clipboard=\(ByteCountFormatter.string(fromByteCount: clipSize, countStyle: .file))
+            Free disk space: \(freeDisk)
+            WebSockets: file_events=\(wsStats["file_events"] ?? 0), clipboard=\(wsStats["clipboard"] ?? 0), upload_status=\(wsStats["upload_status"] ?? 0), ui_events=\(wsStats["ui_events"] ?? 0)
+
+            --- Recent App & Server Logs ---
+            \(logText)
             """
-            emailBody += "\n\(report)\n"
+            emailBody += "\nI've attached a diagnostic report (`lanvan-diagnostic-report.txt`).\n"
             let data = Data(report.utf8)
             attachmentData = data
             let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("lanvan-diagnostic-report.txt")
