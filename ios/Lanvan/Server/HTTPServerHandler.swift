@@ -126,7 +126,9 @@ final class HTTPServerHandler: ChannelInboundHandler, RemovableChannelHandler {
 
                     guard self.streamParseError == nil else { return }
                     do {
-                        try parser.feed(chunk)
+                        try autoreleasepool {
+                            try parser.feed(chunk)
+                        }
                     } catch {
                         self.streamParseError = error
                         parser.cleanupTempFiles()

@@ -55,6 +55,11 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
     public init(storagePaths: StoragePaths = StoragePaths(), networkMonitor: NetworkMonitor = NetworkMonitor()) {
         self.storagePaths = storagePaths
         self.networkMonitor = networkMonitor
+        DiagnosticLogger.shared.configure(dataRoot: storagePaths.dataRoot)
+        if UserDefaults.standard.bool(forKey: "lanvan_server_was_running") {
+            DiagnosticLogger.shared.log("CRASH", "Previous session ended unexpectedly while server was running (possible iOS Jetsam/OOM or OS termination)")
+            UserDefaults.standard.set(false, forKey: "lanvan_server_was_running")
+        }
         let vStore = VersionStore(storagePaths: storagePaths)
         let wsHub = WebSocketHub()
         self.versionStore = vStore
@@ -72,8 +77,11 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
 
     public func start(port: Int = 5000, useTLS: Bool = false, enableBonjour: Bool = true) async throws {
         try storagePaths.ensureDirectoriesExist()
-        _ = networkMonitor.refreshNow()
-        ioQueue.async { [versionStore] in
+        DiagnosticLogger.shared.configure(dataRoot: storagePaths.dataRoot)
+        let netState = networkMonitor.refreshNow()
+        DiagnosticLogger.shared.log("SERVER", "Starting on port \(port) (TLS=\(useTLS), transport=\(netState.transport), ip=\(netState.ipAddress ?? "nil"), iface=\(netState.interfaceName ?? "nil"), reason=\(netState.reason))")
+        ioQueue.async { [versionStore, uploadAssembler] in
+            _ = uploadAssembler.cleanupOrphanedStagingFiles()
             versionStore.autoMigrateExistingFiles()
         }
 
@@ -150,10 +158,13 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
             await MainActor.run {
                 self.boundPort = actualPort
                 self.lifecycleState = .running
+                UserDefaults.standard.set(true, forKey: "lanvan_server_was_running")
+                DiagnosticLogger.shared.log("SERVER", "Bound 0.0.0.0:\(actualPort) (TLS=\(useTLS))")
             }
         } catch {
             try? await group.shutdownGracefully()
             let mapped = Self.mapBindError(error, port: port)
+            DiagnosticLogger.shared.log("SERVER", "Bind failed on port \(port): \(mapped.localizedDescription)")
             await MainActor.run {
                 self.lifecycleState = .error
                 self.lastError = mapped.localizedDescription
@@ -184,6 +195,8 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
 
         await MainActor.run {
             self.lifecycleState = .stopped
+            UserDefaults.standard.set(false, forKey: "lanvan_server_was_running")
+            DiagnosticLogger.shared.log("SERVER", "Stopped cleanly")
         }
     }
 

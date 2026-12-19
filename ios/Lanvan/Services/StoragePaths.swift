@@ -39,23 +39,36 @@ public struct StoragePaths: Sendable {
 
     /// Calculates total bytes currently used in uploads, versions, and clipboard directories.
     public func totalStorageBytes() -> Int64 {
-        let fm = FileManager.default
-        var total: Int64 = 0
-        for dir in [uploadsDir, versionsDir, clipboardDir] {
-            guard let enumerator = fm.enumerator(
-                at: dir,
-                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
-                options: [.skipsHiddenFiles]
-            ) else { continue }
+        return directoryBytes(uploadsDir) + directoryBytes(versionsDir) + directoryBytes(clipboardDir)
+    }
 
-            for case let fileURL as URL in enumerator {
-                let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-                if values?.isRegularFile == true {
-                    total += Int64(values?.fileSize ?? 0)
-                }
+    public func directoryBytes(_ dir: URL) -> Int64 {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            if values?.isRegularFile == true {
+                total += Int64(values?.fileSize ?? 0)
             }
         }
         return total
+    }
+
+    public func freeDiskSpaceBytes() -> Int64? {
+        let values = try? dataRoot.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+        if let important = values?.volumeAvailableCapacityForImportantUsage, important > 0 {
+            return important
+        }
+        if let basic = values?.volumeAvailableCapacity {
+            return Int64(basic)
+        }
+        return nil
     }
 
     public func clearAllData() throws {

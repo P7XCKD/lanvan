@@ -90,6 +90,8 @@ struct DashboardView: View {
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showSettings) {
             SettingsView(
+                server: server,
+                networkMonitor: networkMonitor,
                 useHTTPS: $useHTTPS,
                 autoClearOnStop: $autoClearOnStop,
                 keepAliveBackground: $keepAliveBackground,
@@ -669,11 +671,16 @@ struct DashboardView: View {
             var addedNames: [String] = []
             for (idx, item) in items.enumerated() {
                 do {
-                    guard let data = try await item.loadTransferable(type: Data.self) else { continue }
-                    let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
+                    guard let picked = try await item.loadTransferable(type: PickedMediaFile.self) else { continue }
+                    let ext = picked.url.pathExtension.isEmpty
+                        ? (item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg")
+                        : picked.url.pathExtension
                     let name = "photo_\(Int(Date().timeIntervalSince1970))_\(idx + 1).\(ext)"
                     let staging = server.storagePaths.tempChunksDir.appendingPathComponent("photo_\(UUID().uuidString).\(ext)")
-                    try data.write(to: staging, options: .atomic)
+                    if FileManager.default.fileExists(atPath: staging.path) {
+                        try FileManager.default.removeItem(at: staging)
+                    }
+                    try FileManager.default.moveItem(at: picked.url, to: staging)
                     let (ok, _) = server.versionStore.createVersionTransaction(
                         targetDir: "",
                         filename: name,
@@ -688,6 +695,7 @@ struct DashboardView: View {
                         try? FileManager.default.removeItem(at: staging)
                     }
                 } catch {
+                    DiagnosticLogger.shared.log("PHOTOS", "Failed to import photo item: \(error.localizedDescription)")
                     continue
                 }
             }
@@ -700,6 +708,22 @@ struct DashboardView: View {
                 importStatusMessage = addedNames.isEmpty ? "No photos imported." : "Added \(addedNames.count) photo(s)/video(s) to Lanvan."
                 refreshStorageUsage()
             }
+        }
+    }
+}
+
+private struct PickedMediaFile: Transferable {
+    let url: URL
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(contentType: .item) { item in
+            SentTransferredFile(item.url)
+        } importing: { received in
+            let ext = received.file.pathExtension.isEmpty ? "bin" : received.file.pathExtension
+            let dest = FileManager.default.temporaryDirectory
+                .appendingPathComponent("lanvan_pick_\(UUID().uuidString).\(ext)")
+            try FileManager.default.copyItem(at: received.file, to: dest)
+            return Self(url: dest)
         }
     }
 }
