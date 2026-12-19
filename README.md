@@ -41,7 +41,7 @@ Lanvan stores files on the computer running it. Nothing is sent outside your loc
 | Chunked upload | Large files split and reassembled for reliable transfer |
 | Version history | Previous versions of uploaded files retained |
 | HTTPS optional | Self-signed certificate auto-generated when enabled |
-| Cross-platform server | Runs on Windows, Linux, macOS, Android (Termux) |
+| Cross-platform server | Runs on Android, iOS, Windows, Linux, macOS, and Docker |
 | Network support | Wi-Fi, Ethernet, and mobile hotspot (any local network) |
 | Docker image | Pre-built image available on Docker Hub |
 
@@ -49,18 +49,45 @@ Lanvan stores files on the computer running it. Nothing is sent outside your loc
 
 ---
 
-## Quick Start
+## Quick Start — Choose Your Platform
 
-Lanvan has two ways to run. Choose the one that fits you:
-
-| Method | Best for | Requires |
+| Platform | Method | Requires |
 |---|---|---|
-| **Docker** (recommended) | Most users — no Python setup needed | Docker Desktop (Windows/macOS) or Docker Engine (Linux) |
-| **Python** (`python run.py`) | Developers, Android/Termux, no Docker | Python 3.9+ |
+| **Android (10+)** | Native APK | Download `lanvan-v1.1.5_androidbuild.apk` from [Releases](https://github.com/P7XCKD/lanvan/releases) |
+| **iOS (16.0+)** | Unsigned IPA | **LiveContainer** (or Sideloadly / AltStore) + `Lanvan-v1.1.5_iosbuild.ipa` |
+| **Desktop / Server (Recommended)** | **Docker** | Docker Desktop (Windows/macOS) or Docker Engine (Linux) |
+| **Developers / Termux** | **Python** (`python run.py`) | Python 3.9+ |
 
-Jump to the right section:
-- [Run with Docker →](#docker-installation)
-- [Run with Python →](#python-installation)
+Jump to your platform:
+- [Android Installation →](#android-installation)
+- [iOS Installation →](#ios-installation)
+- [Docker Installation →](#docker-installation)
+- [Python Installation →](#python-installation)
+
+---
+
+## Android Installation
+
+1. Download **`lanvan-v1.1.5_androidbuild.apk`** from the [GitHub Releases](https://github.com/P7XCKD/lanvan/releases) page.
+2. Open the downloaded `.apk` file on your Android device (Android 10+ / API 29+) and allow **Install from unknown sources** if prompted.
+3. Open **Lanvan** and tap **Start Lanvan**.
+4. Scan the displayed QR code or open the shown URL (e.g. `http://192.168.x.x:5000`) from any browser on the same Wi-Fi or mobile hotspot.
+
+> [!TIP]
+> Grant **Background Operation** permission when prompted so large file transfers keep running smoothly when your screen turns off.
+
+---
+
+## iOS Installation
+
+1. Download **`Lanvan-v1.1.5_iosbuild.ipa`** from the [GitHub Releases](https://github.com/P7XCKD/lanvan/releases) page.
+2. Import and open it in **LiveContainer** (or sign and install it with **Sideloadly** / **AltStore**).
+3. Allow **Local Network** permission when prompted — or open iOS **Settings → Privacy & Security → Local Network** and turn **LiveContainer / Lanvan** **ON**.
+4. Open **Lanvan**, tap **Start Lanvan**, and scan the QR code or open the shown URL from any browser on the same Wi-Fi or Personal Hotspot.
+
+> [!NOTE]
+> - **Large transfers**: Keep Lanvan open in the foreground during multi-GB transfers (the screen stays awake automatically while running), or enable **Keep Alive in Background** in **Settings**.
+> - **In-app sharing**: Once the server is running, you can add files or photos directly from your iPhone using **Add Files** and **Add Photos** on the dashboard.
 
 ---
 
@@ -578,6 +605,7 @@ This generates minified JS/CSS into `dist/`. The `run.py` launcher auto-builds w
 ```
 lanvan/
   ├── android/              # Native Android App (Chaquopy)
+  ├── ios/                  # Native iOS App (Swift / SwiftNIO / SwiftUI)
   ├── app/                  # FastAPI application source
   │   ├── core/             # Cryptography, validation, streaming, locks
   │   ├── routers/          # API route controllers
