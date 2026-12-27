@@ -195,6 +195,15 @@ final class FileAndVersionStage2Tests: XCTestCase {
         let (ifRangeData, ifRangeResp) = try await URLSession.shared.data(for: ifRangeReq)
         XCTAssertEqual((ifRangeResp as? HTTPURLResponse)?.statusCode, 200)
         XCTAssertEqual(ifRangeData.count, size)
+
+        // 7. RFC 9110 end-clamping for Range exceeding fileSize
+        var clampReq = URLRequest(url: url("/download/large.bin"))
+        clampReq.setValue("bytes=\(size - 64)-\(size + 5000)", forHTTPHeaderField: "Range")
+        let (clampData, clampResp) = try await URLSession.shared.data(for: clampReq)
+        let httpClamp = clampResp as? HTTPURLResponse
+        XCTAssertEqual(httpClamp?.statusCode, 206)
+        XCTAssertEqual(clampData.count, 64)
+        XCTAssertEqual(httpClamp?.value(forHTTPHeaderField: "Content-Range"), "bytes \(size - 64)-\(size - 1)/\(size)")
     }
 
     func testFolderRenameDeleteSyncsVersionStoreAndZipDownloads() async throws {

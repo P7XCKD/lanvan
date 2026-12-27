@@ -494,11 +494,13 @@ public final class UploadAssembler: @unchecked Sendable {
 
         var uploadedNames: [String] = []
         var failedCount = 0
+        var invalidPathCount = 0
 
         for part in uploadedParts {
             guard let resolved = resolveUploadPath(parentPath: parentPath, rawFilename: part.filename) else {
                 try? FileManager.default.removeItem(at: part.tempURL)
                 failedCount += 1
+                invalidPathCount += 1
                 continue
             }
 
@@ -522,9 +524,11 @@ public final class UploadAssembler: @unchecked Sendable {
         }
 
         if uploadedNames.isEmpty {
-            return FileOperationResult(statusCode: 500, payload: [
+            let status = (invalidPathCount > 0 && invalidPathCount == failedCount) ? 400 : 500
+            let msg = (status == 400) ? "Invalid filename or upload path" : "All uploads failed"
+            return FileOperationResult(statusCode: status, payload: [
                 "status": "error",
-                "msg": "All uploads failed",
+                "msg": msg,
                 "protocol": "HTTP"
             ])
         }

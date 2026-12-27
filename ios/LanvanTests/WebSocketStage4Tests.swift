@@ -51,6 +51,7 @@ final class WebSocketStage4Tests: XCTestCase {
             }
             group.addTask {
                 try await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                task.cancel(with: .goingAway, reason: nil)
                 throw URLError(.timedOut)
             }
             let result = try await group.next()!
@@ -319,6 +320,17 @@ final class WebSocketStage4Tests: XCTestCase {
         // Subscribe to a different upload via path-based endpoint
         let otherWS = try await connectWS("/ws/upload-status/other_file.bin")
         let targetWS = try await connectWS("/ws/upload-status/target_file.bin")
+
+        // Drain and verify initial upload_status snapshots sent on path-based connect
+        let otherInitMsg = try await receiveText(otherWS)
+        let otherInitJSON = try JSONSerialization.jsonObject(with: Data(otherInitMsg.utf8)) as? [String: Any]
+        XCTAssertEqual(otherInitJSON?["type"] as? String, "upload_status")
+        XCTAssertEqual(otherInitJSON?["upload_id"] as? String, "other_file.bin")
+
+        let targetInitMsg = try await receiveText(targetWS)
+        let targetInitJSON = try JSONSerialization.jsonObject(with: Data(targetInitMsg.utf8)) as? [String: Any]
+        XCTAssertEqual(targetInitJSON?["type"] as? String, "upload_status")
+        XCTAssertEqual(targetInitJSON?["upload_id"] as? String, "target_file.bin")
 
         server.webSocketHub.updateUploadProgress(uploadId: "target_file.bin", progressData: [
             "status": "uploading",

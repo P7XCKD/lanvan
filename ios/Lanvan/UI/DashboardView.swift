@@ -42,6 +42,8 @@ struct DashboardView: View {
     @State private var storageBytes: Int64 = 0
     @State private var alertMessage: String?
     @State private var importStatusMessage: String?
+    @State private var isImporting = false
+    @State private var importProgress: Double = 0
     @State private var copiedAddress = false
     @State private var storageTimer: Timer?
 
@@ -460,6 +462,7 @@ struct DashboardView: View {
                                 .stroke(LanvanTheme.borderOutline, lineWidth: 1)
                         )
                 }
+                .disabled(isImporting)
 
                 PhotosPicker(
                     selection: $selectedPhotoItems,
@@ -476,12 +479,37 @@ struct DashboardView: View {
                                 .stroke(LanvanTheme.borderOutline, lineWidth: 1)
                         )
                 }
+                .disabled(isImporting)
             }
 
-            if let importStatusMessage {
-                Text(importStatusMessage)
-                    .font(.system(size: 12))
-                    .foregroundStyle(LanvanTheme.primaryBlue)
+            if isImporting {
+                VStack(alignment: .leading, spacing: 6) {
+                    ProgressView(value: importProgress)
+                        .tint(LanvanTheme.primaryBlue)
+                    if let importStatusMessage {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .scaleEffect(0.75)
+                                .tint(LanvanTheme.primaryBlue)
+                            Text(importStatusMessage)
+                                .font(.system(size: 12))
+                                .foregroundStyle(LanvanTheme.textMuted)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                }
+                .padding(.top, 2)
+            } else if let importStatusMessage {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(LanvanTheme.primaryBlue)
+                    Text(importStatusMessage)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(LanvanTheme.primaryBlue)
+                }
+                .padding(.top, 2)
             }
         }
         .padding(20)
@@ -618,14 +646,22 @@ struct DashboardView: View {
     private func handlePickedDocumentCopies(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
         try? server.storagePaths.ensureDirectoriesExist()
+        isImporting = true
+        importProgress = 0
+        importStatusMessage = "Preparing \(urls.count) file(s)..."
 
         Task.detached(priority: .userInitiated) {
             var addedNames: [String] = []
             var lastErr: String?
+            let total = urls.count
 
-            for url in urls {
+            for (idx, url) in urls.enumerated() {
                 let safeName = FileService.sanitizeFilename(url.lastPathComponent)
                 let finalName = safeName.isEmpty ? "imported_\(Int(Date().timeIntervalSince1970))" : safeName
+                await MainActor.run {
+                    importStatusMessage = "Adding \(idx + 1)/\(total): \(finalName)"
+                    importProgress = Double(idx) / Double(total)
+                }
                 let staging = server.storagePaths.tempChunksDir.appendingPathComponent("imp_\(UUID().uuidString)_\(finalName)")
                 do {
                     if FileManager.default.fileExists(atPath: staging.path) {
@@ -649,6 +685,9 @@ struct DashboardView: View {
                     lastErr = error.localizedDescription
                     try? FileManager.default.removeItem(at: staging)
                 }
+                await MainActor.run {
+                    importProgress = Double(idx + 1) / Double(total)
+                }
             }
 
             if !addedNames.isEmpty {
@@ -656,6 +695,7 @@ struct DashboardView: View {
                 server.webSocketHub.broadcastFileEvent(action: "upload", targetDir: "", path: addedNames.joined(separator: ", "))
             }
             await MainActor.run {
+                isImporting = false
                 if !addedNames.isEmpty {
                     importStatusMessage = "Added \(addedNames.count) file(s) to Lanvan."
                 } else {
@@ -667,10 +707,19 @@ struct DashboardView: View {
     }
 
     private func handleSelectedPhotos(_ items: [PhotosPickerItem]) {
+        isImporting = true
+        importProgress = 0
+        importStatusMessage = "Preparing \(items.count) photo(s)/video(s)..."
+
         Task.detached(priority: .userInitiated) {
             try? server.storagePaths.ensureDirectoriesExist()
             var addedNames: [String] = []
+            let total = items.count
             for (idx, item) in items.enumerated() {
+                await MainActor.run {
+                    importStatusMessage = "Adding photo/video \(idx + 1)/\(total)..."
+                    importProgress = Double(idx) / Double(total)
+                }
                 do {
                     guard let picked = try await item.loadTransferable(type: PickedMediaFile.self) else { continue }
                     let ext = picked.url.pathExtension.isEmpty
@@ -699,6 +748,9 @@ struct DashboardView: View {
                     DiagnosticLogger.shared.log("PHOTOS", "Failed to import photo item: \(error.localizedDescription)")
                     continue
                 }
+                await MainActor.run {
+                    importProgress = Double(idx + 1) / Double(total)
+                }
             }
             if !addedNames.isEmpty {
                 server.webSocketHub.notifyFileListUpdated(files: addedNames)
@@ -706,6 +758,7 @@ struct DashboardView: View {
             }
             await MainActor.run {
                 selectedPhotoItems = []
+                isImporting = false
                 importStatusMessage = addedNames.isEmpty ? "No photos imported." : "Added \(addedNames.count) photo(s)/video(s) to Lanvan."
                 refreshStorageUsage()
             }

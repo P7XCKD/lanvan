@@ -25,9 +25,8 @@ jobs:
           xcodebuild -version
           swift --version
 
-      - name: Run Swift Package tests (Stages 1-4)
+      - name: Run Swift Package tests (Stages 1-5)
         working-directory: ios
-        continue-on-error: true
         run: swift test
 
       - name: Install XcodeGen

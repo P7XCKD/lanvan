@@ -503,6 +503,7 @@ public final class FileService: @unchecked Sendable {
 
         // If-Range: if client provides a quoted ETag that doesn't match, serve full 200 OK instead of 206.
         let ifRangeClean = ifRange?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "W/", with: "", options: .anchored)
         let shouldIgnoreRangeForIfRange = (ifRangeClean?.hasPrefix("\"") == true && ifRangeClean != etag)
 
         if let rangeHeader, !rangeHeader.isEmpty, !shouldIgnoreRangeForIfRange {
@@ -632,7 +633,7 @@ public final class FileService: @unchecked Sendable {
         if !startStr.isEmpty && !endStr.isEmpty {
             guard let s = Int64(startStr), let e = Int64(endStr) else { return nil }
             start = s
-            end = e
+            end = min(e, fileSize - 1)
         } else if !startStr.isEmpty {
             guard let s = Int64(startStr) else { return nil }
             start = s

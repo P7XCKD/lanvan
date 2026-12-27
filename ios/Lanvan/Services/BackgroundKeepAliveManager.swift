@@ -16,8 +16,8 @@ public final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLoc
     private override init() {
         super.init()
         manager.delegate = self
-        manager.desiredAccuracy = kCLLocationAccuracyThreeKilometers
-        manager.distanceFilter = 1000
+        manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+        manager.distanceFilter = kCLDistanceFilterNone
         manager.pausesLocationUpdatesAutomatically = false
         authorizationStatus = manager.authorizationStatus
     }
@@ -31,8 +31,12 @@ public final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLoc
             switch status {
             case .notDetermined:
                 self.manager.requestAlwaysAuthorization()
-            case .authorizedAlways, .authorizedWhenInUse:
+            case .authorizedAlways:
                 self.beginLocationUpdates()
+            #if os(iOS)
+            case .authorizedWhenInUse:
+                self.beginLocationUpdates()
+            #endif
             default:
                 self.isActive = false
             }
@@ -57,12 +61,18 @@ public final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLoc
         #endif
         manager.startUpdatingLocation()
         isActive = true
+        DiagnosticLogger.shared.log("KEEPALIVE", "Started background location keep-alive (auth=\(manager.authorizationStatus.rawValue))")
     }
 
     public func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         DispatchQueue.main.async {
             self.authorizationStatus = manager.authorizationStatus
-            if self.wantsActive && (manager.authorizationStatus == .authorizedAlways || manager.authorizationStatus == .authorizedWhenInUse) {
+            #if os(iOS)
+            let isAuthorized = manager.authorizationStatus == .authorizedAlways || manager.authorizationStatus == .authorizedWhenInUse
+            #else
+            let isAuthorized = manager.authorizationStatus == .authorizedAlways
+            #endif
+            if self.wantsActive && isAuthorized {
                 self.beginLocationUpdates()
             } else if manager.authorizationStatus == .denied || manager.authorizationStatus == .restricted {
                 self.isActive = false

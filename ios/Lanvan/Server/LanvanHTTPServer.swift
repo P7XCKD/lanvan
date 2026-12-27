@@ -161,6 +161,8 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
                 UserDefaults.standard.set(true, forKey: "lanvan_server_was_running")
                 DiagnosticLogger.shared.log("SERVER", "Bound 0.0.0.0:\(actualPort) (TLS=\(useTLS))")
             }
+
+            Self.triggerLocalNetworkPermissionPrompt()
         } catch {
             try? await group.shutdownGracefully()
             let mapped = Self.mapBindError(error, port: port)
@@ -225,6 +227,21 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
         let tlsOptions = NWProtocolTLS.Options()
         sec_protocol_options_set_local_identity(tlsOptions.securityProtocolOptions, nwIdentity)
         return tlsOptions
+    }
+
+    /// Listening on a TCP port alone does not trigger iOS's Local Network permission dialog (Apple TN3179).
+    /// A brief, non-blocking Bonjour browse forces iOS to prompt the user so Wi-Fi LAN peers are not silently blocked.
+    private static func triggerLocalNetworkPermissionPrompt() {
+        #if os(iOS)
+        let params = NWParameters()
+        params.includePeerToPeer = false
+        let browser = NWBrowser(for: .bonjour(type: "_http._tcp", domain: nil), using: params)
+        let queue = DispatchQueue(label: "com.probz.lanvan.local-network-trigger")
+        browser.start(queue: queue)
+        queue.asyncAfter(deadline: .now() + 1.5) {
+            browser.cancel()
+        }
+        #endif
     }
 
     private static func mapBindError(_ error: Error, port: Int) -> LanvanServerError {
