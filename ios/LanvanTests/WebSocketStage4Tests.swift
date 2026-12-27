@@ -51,6 +51,7 @@ final class WebSocketStage4Tests: XCTestCase {
             }
             group.addTask {
                 try await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                task.cancel(with: .goingAway, reason: nil)
                 throw URLError(.timedOut)
             }
             let result = try await group.next()!
