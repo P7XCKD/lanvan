@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import CoreLocation
 import MessageUI
 #if canImport(LanvanServerCore)
 import LanvanServerCore
@@ -27,6 +28,7 @@ struct SettingsView: View {
     @Environment(\.openURL) private var openURL
     @State private var showFeedbackSheet = false
     @State private var protocolSwitchNotice: String?
+    @ObservedObject private var keepAlive = BackgroundKeepAliveManager.shared
 
     var body: some View {
         ZStack {
@@ -122,19 +124,48 @@ struct SettingsView: View {
                             .tracking(0.8)
                             .foregroundStyle(SettingsTheme.primaryBlue)
 
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Keep Alive in Background")
-                                    .font(.system(size: 14, weight: .bold))
-                                    .foregroundStyle(SettingsTheme.textPrimary)
-                                Text("Uses low-power location only while Lanvan is running so iOS does not suspend transfers, and stops automatically when Lanvan stops.")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(SettingsTheme.textMuted)
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Keep Alive in Background")
+                                        .font(.system(size: 14, weight: .bold))
+                                        .foregroundStyle(SettingsTheme.textPrimary)
+                                    Text("Uses low-power location only while Lanvan is running so iOS does not suspend transfers, and stops automatically when Lanvan stops.")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(SettingsTheme.textMuted)
+                                }
+                                Spacer()
+                                Toggle("", isOn: $keepAliveBackground)
+                                    .labelsHidden()
+                                    .tint(SettingsTheme.primaryBlue)
                             }
-                            Spacer()
-                            Toggle("", isOn: $keepAliveBackground)
-                                .labelsHidden()
-                                .tint(SettingsTheme.primaryBlue)
+
+                            if keepAliveBackground {
+                                if keepAlive.isActive {
+                                    Text("Status: Active (location keep-alive running)")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(Color(red: 0x81 / 255, green: 0xc9 / 255, blue: 0x95 / 255))
+                                } else if keepAlive.authorizationStatus == .denied || keepAlive.authorizationStatus == .restricted {
+                                    Button {
+                                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                                            openURL(url)
+                                        }
+                                    } label: {
+                                        Text("Location permission denied — tap to open iOS Settings")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(Color(red: 0xfd / 255, green: 0xd6 / 255, blue: 0x63 / 255))
+                                    }
+                                    .buttonStyle(.plain)
+                                } else if !isServerRunning {
+                                    Text("Status: Armed (will start when Lanvan runs)")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(SettingsTheme.textMuted)
+                                } else {
+                                    Text("Status: Waiting for iOS Location permission...")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(Color(red: 0xfd / 255, green: 0xd6 / 255, blue: 0x63 / 255))
+                                }
+                            }
                         }
                         .padding(16)
                         .background(SettingsTheme.cardSurface)

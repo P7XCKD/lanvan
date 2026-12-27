@@ -16,8 +16,8 @@ public final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLoc
     private override init() {
         super.init()
         manager.delegate = self
-        manager.desiredAccuracy = kCLLocationAccuracyThreeKilometers
-        manager.distanceFilter = 1000
+        manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+        manager.distanceFilter = kCLDistanceFilterNone
         manager.pausesLocationUpdatesAutomatically = false
         authorizationStatus = manager.authorizationStatus
     }
@@ -61,6 +61,7 @@ public final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLoc
         #endif
         manager.startUpdatingLocation()
         isActive = true
+        DiagnosticLogger.shared.log("KEEPALIVE", "Started background location keep-alive (auth=\(manager.authorizationStatus.rawValue))")
     }
 
     public func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
