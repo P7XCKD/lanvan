@@ -26,6 +26,7 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @State private var showFeedbackSheet = false
+    @State private var protocolSwitchNotice: String?
 
     var body: some View {
         ZStack {
@@ -65,7 +66,7 @@ struct SettingsView: View {
                             subtitle: "Simple local connection · Default",
                             selected: !useHTTPS
                         ) {
-                            useHTTPS = false
+                            switchProtocol(toHTTPS: false)
                         }
 
                         protocolOptionCard(
@@ -73,11 +74,15 @@ struct SettingsView: View {
                             subtitle: "Encrypted local connection (self-signed cert)",
                             selected: useHTTPS
                         ) {
-                            useHTTPS = true
+                            switchProtocol(toHTTPS: true)
                         }
 
-                        if isServerRunning {
-                            Text("Restart Lanvan to apply connection changes.")
+                        if let protocolSwitchNotice {
+                            Text(protocolSwitchNotice)
+                                .font(.system(size: 12))
+                                .foregroundStyle(SettingsTheme.primaryBlue)
+                        } else if isServerRunning {
+                            Text("Switching protocol will stop the running server.")
                                 .font(.system(size: 12))
                                 .foregroundStyle(SettingsTheme.textMuted)
                         }
@@ -199,6 +204,19 @@ struct SettingsView: View {
                 useHTTPS: useHTTPS
             )
             .preferredColorScheme(.dark)
+        }
+    }
+
+    private func switchProtocol(toHTTPS target: Bool) {
+        guard useHTTPS != target else { return }
+        useHTTPS = target
+        if server.lifecycleState == .running || server.lifecycleState == .starting {
+            Task {
+                await server.stop()
+                await MainActor.run {
+                    protocolSwitchNotice = "Server stopped. Start Lanvan to serve over \(target ? "HTTPS" : "HTTP")."
+                }
+            }
         }
     }
 
