@@ -26,8 +26,12 @@ final class HTTPServerHandler: ChannelInboundHandler, RemovableChannelHandler {
     private var activeFileHandle: FileHandle?
     private var pendingDeleteURL: URL?
     private var isClosed = false
+    private var isPausedForWritability = false
+    private var pendingStreamContext: ChannelHandlerContext?
+    private var pendingStreamRemaining: Int64 = 0
+    private var pendingStreamKeepAlive: Bool = false
 
-    private let streamChunkSize = 512 * 1024
+    private let streamChunkSize = 256 * 1024
     private let maxBufferedBodyBytes = 4 * 1024 * 1024
     private let highWaterParseBytes = 4 * 1024 * 1024
     private let lowWaterParseBytes = 1 * 1024 * 1024
@@ -281,7 +285,23 @@ final class HTTPServerHandler: ChannelInboundHandler, RemovableChannelHandler {
         context.close(promise: nil)
     }
 
+    func channelWritabilityChanged(context: ChannelHandlerContext) {
+        if context.channel.isWritable,
+           isPausedForWritability,
+           !isClosed,
+           let handle = activeFileHandle,
+           let ctx = pendingStreamContext {
+            isPausedForWritability = false
+            pendingStreamContext = nil
+            streamNextChunk(handle: handle, remaining: pendingStreamRemaining, context: ctx, keepAlive: pendingStreamKeepAlive)
+        }
+        context.fireChannelWritabilityChanged()
+    }
+
     private func cleanupResources() {
+        isPausedForWritability = false
+        pendingStreamContext = nil
+        pendingStreamRemaining = 0
         if let handle = activeFileHandle {
             try? handle.close()
             activeFileHandle = nil
@@ -399,6 +419,11 @@ final class HTTPServerHandler: ChannelInboundHandler, RemovableChannelHandler {
         context: ChannelHandlerContext,
         keepAlive: Bool
     ) {
+        guard !isClosed else {
+            cleanupResources()
+            return
+        }
+
         guard remaining > 0 else {
             cleanupResources()
             let endPromise = context.eventLoop.makePromise(of: Void.self)
@@ -408,6 +433,14 @@ final class HTTPServerHandler: ChannelInboundHandler, RemovableChannelHandler {
                     context.close(promise: nil)
                 }
             }
+            return
+        }
+
+        if !context.channel.isWritable {
+            isPausedForWritability = true
+            pendingStreamContext = context
+            pendingStreamRemaining = remaining
+            pendingStreamKeepAlive = keepAlive
             return
         }
 
