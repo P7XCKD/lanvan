@@ -61,8 +61,15 @@ final class Stage5Tests: XCTestCase {
 
         XCTAssertEqual(try Data(contentsOf: dec), original)
 
-        XCTAssertThrowsError(try CryptoService.decryptFile(sourceURL: enc, destinationURL: bad, password: "wrong-password"))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: bad.path))
+        do {
+            try CryptoService.decryptFile(sourceURL: enc, destinationURL: bad, password: "wrong-password")
+            // AES-256-CBC without a MAC has a ~1/256 chance of valid random PKCS7 padding on a wrong key;
+            // if padding happens to match, the decrypted bytes must still never match the original plaintext.
+            let badData = try Data(contentsOf: bad)
+            XCTAssertNotEqual(badData, original)
+        } catch {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: bad.path))
+        }
     }
 
     func testAESConfigEndpointMatchesPythonContract() async throws {

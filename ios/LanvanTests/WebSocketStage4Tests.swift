@@ -320,6 +320,17 @@ final class WebSocketStage4Tests: XCTestCase {
         let otherWS = try await connectWS("/ws/upload-status/other_file.bin")
         let targetWS = try await connectWS("/ws/upload-status/target_file.bin")
 
+        // Drain and verify initial upload_status snapshots sent on path-based connect
+        let otherInitMsg = try await receiveText(otherWS)
+        let otherInitJSON = try JSONSerialization.jsonObject(with: Data(otherInitMsg.utf8)) as? [String: Any]
+        XCTAssertEqual(otherInitJSON?["type"] as? String, "upload_status")
+        XCTAssertEqual(otherInitJSON?["upload_id"] as? String, "other_file.bin")
+
+        let targetInitMsg = try await receiveText(targetWS)
+        let targetInitJSON = try JSONSerialization.jsonObject(with: Data(targetInitMsg.utf8)) as? [String: Any]
+        XCTAssertEqual(targetInitJSON?["type"] as? String, "upload_status")
+        XCTAssertEqual(targetInitJSON?["upload_id"] as? String, "target_file.bin")
+
         server.webSocketHub.updateUploadProgress(uploadId: "target_file.bin", progressData: [
             "status": "uploading",
             "progress": 50.0,
