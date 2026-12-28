@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import Network
 import Darwin
 
@@ -56,7 +57,7 @@ public final class NetworkMonitor: ObservableObject, @unchecked Sendable {
     }
 
     public func refreshNow() -> LanNetworkState {
-        let detected = Self.detectShareableLanNetwork(path: nil)
+        let detected = Self.detectShareableLanNetwork(path: monitor.currentPath)
         DispatchQueue.main.async {
             self.state = detected
         }
@@ -65,6 +66,11 @@ public final class NetworkMonitor: ObservableObject, @unchecked Sendable {
 
     /// Walks active BSD interfaces via `getifaddrs`, preferring Wi-Fi (`en0`), then Hotspot (`ap*`/`bridge*`), then Ethernet.
     public static func detectShareableLanNetwork(path: NWPath?) -> LanNetworkState {
+        if let path, path.status != .satisfied {
+            return LanNetworkState(available: false, ipAddress: nil, interfaceName: nil, transport: "NONE", reason: "NO_NETWORK")
+        }
+
+        let activeInterfaceNames = path.map { Set($0.availableInterfaces.map(\.name)) }
         var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddrPtr) == 0, let firstAddr = ifaddrPtr else {
             return LanNetworkState(available: false, ipAddress: nil, interfaceName: nil, transport: "NONE", reason: "IFADDR_FAILED")
@@ -88,6 +94,9 @@ public final class NetworkMonitor: ObservableObject, @unchecked Sendable {
             }
 
             let name = String(cString: current.pointee.ifa_name)
+            if let activeInterfaceNames, !activeInterfaceNames.contains(name) {
+                continue
+            }
             let lower = name.lowercased()
             if lower.hasPrefix("utun") || lower.hasPrefix("lo") || lower.hasPrefix("awdl") || lower.hasPrefix("llw") {
                 continue
@@ -131,9 +140,6 @@ public final class NetworkMonitor: ObservableObject, @unchecked Sendable {
         }
         if hasCellular {
             return LanNetworkState(available: false, ipAddress: nil, interfaceName: nil, transport: "CELLULAR", reason: "CELLULAR_ONLY")
-        }
-        if let path, path.status == .unsatisfied {
-            return LanNetworkState(available: false, ipAddress: nil, interfaceName: nil, transport: "NONE", reason: "NO_NETWORK")
         }
         return LanNetworkState(available: false, ipAddress: nil, interfaceName: nil, transport: "NONE", reason: "NO_LAN_INTERFACE")
     }

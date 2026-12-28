@@ -1,5 +1,9 @@
 import XCTest
+#if canImport(LanvanServerCore)
 @testable import LanvanServerCore
+#else
+@testable import Lanvan
+#endif
 
 final class WebSocketStage4Tests: XCTestCase {
     private var tempRoot: URL!

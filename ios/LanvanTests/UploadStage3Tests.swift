@@ -1,6 +1,10 @@
 import XCTest
 import CryptoKit
+#if canImport(LanvanServerCore)
 @testable import LanvanServerCore
+#else
+@testable import Lanvan
+#endif
 
 final class UploadStage3Tests: XCTestCase {
     private var tempRoot: URL!

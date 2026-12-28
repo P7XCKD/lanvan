@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import CoreLocation
 
 /// Optional low-power location keep-alive so iOS does not suspend the embedded server

@@ -50,9 +50,9 @@ struct DashboardView: View {
     private var isRunning: Bool { server.lifecycleState == .running }
     private var isBusy: Bool { server.lifecycleState == .starting || server.lifecycleState == .stopping }
 
-    private var lanURLString: String {
+    private var lanURLString: String? {
         let scheme = server.isHTTPS ? "https" : "http"
-        let host = networkMonitor.state.ipAddress ?? "127.0.0.1"
+        guard let host = networkMonitor.state.ipAddress else { return nil }
         return "\(scheme)://\(host):\(server.boundPort)"
     }
 
@@ -72,7 +72,7 @@ struct DashboardView: View {
                     }
 
                     if isRunning {
-                        if networkMonitor.state.available {
+                        if networkMonitor.state.available && networkMonitor.state.ipAddress != nil {
                             runningConnectedCard
                         } else {
                             runningDegradedCard
@@ -305,25 +305,39 @@ struct DashboardView: View {
                 .foregroundStyle(LanvanTheme.textMuted)
                 .multilineTextAlignment(.center)
 
-            QRCodeView(content: lanURLString)
-                .frame(width: 192, height: 192)
-                .padding(8)
-                .background(Color.white)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .onTapGesture {
+            if let lanURLString {
+                QRCodeView(content: lanURLString)
+                    .frame(width: 192, height: 192)
+                    .padding(8)
+                    .background(Color.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .onTapGesture {
+                        openInDefaultBrowser()
+                    }
+
+                Text("Scan to connect")
+                    .font(.system(size: 12))
+                    .foregroundStyle(LanvanTheme.textMuted)
+
+                Button {
                     openInDefaultBrowser()
+                } label: {
+                    Text(lanURLString)
+                        .font(.system(size: 16, weight: .bold, design: .monospaced))
+                        .foregroundStyle(LanvanTheme.primaryBlue)
                 }
+            } else {
+                Text("No LAN address is available yet. Reconnect to Wi-Fi or enable a hotspot.")
+                    .font(.system(size: 13))
+                    .foregroundStyle(LanvanTheme.warningAmber)
+                    .multilineTextAlignment(.center)
+            }
 
-            Text("Scan to connect")
-                .font(.system(size: 12))
-                .foregroundStyle(LanvanTheme.textMuted)
-
-            Button {
-                openInDefaultBrowser()
-            } label: {
-                Text(lanURLString)
-                    .font(.system(size: 16, weight: .bold, design: .monospaced))
-                    .foregroundStyle(LanvanTheme.primaryBlue)
+            if server.bonjourError != nil {
+                Text("Nearby-device discovery failed. Use the IP address above and check Lanvan's Local Network permission in iOS Settings.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(LanvanTheme.warningAmber)
+                    .multilineTextAlignment(.center)
             }
 
             Text("If another device cannot reach this URL, enable Local Network for Lanvan / LiveContainer in iOS Settings.")
@@ -333,6 +347,7 @@ struct DashboardView: View {
 
             HStack(spacing: 12) {
                 Button {
+                    guard let lanURLString else { return }
                     UIPasteboard.general.string = lanURLString
                     copiedAddress = true
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
@@ -638,9 +653,11 @@ struct DashboardView: View {
     }
 
     private func openInDefaultBrowser() {
-        if let url = URL(string: lanURLString) ?? localPortalURL {
-            openURL(url)
+        guard let lanURLString, let url = URL(string: lanURLString) else {
+            alertMessage = "No LAN address is available. Reconnect to Wi-Fi or enable a hotspot, then try again."
+            return
         }
+        openURL(url)
     }
 
     private func handlePickedDocumentCopies(_ urls: [URL]) {
