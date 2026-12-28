@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import Network
 import Security
 import NIOCore
@@ -31,12 +32,63 @@ public enum LanvanServerError: Error, LocalizedError {
     }
 }
 
+private final class LanvanBonjourPublisher: NSObject, NetServiceDelegate {
+    private var service: NetService?
+    private var onFailure: ((String) -> Void)?
+    private let stateLock = NSLock()
+    private var published = false
+
+    var isPublished: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return published
+    }
+
+    func publish(port: Int, useTLS: Bool, onFailure: @escaping (String) -> Void) {
+        stop()
+        self.onFailure = onFailure
+        let type = useTLS ? "_https._tcp." : "_http._tcp."
+        let service = NetService(domain: "local.", type: type, name: "Lanvan", port: Int32(port))
+        service.delegate = self
+        self.service = service
+        service.publish()
+    }
+
+    func stop() {
+        let service = self.service
+        self.service = nil
+        self.onFailure = nil
+        setPublished(false)
+        service?.delegate = nil
+        service?.stop()
+    }
+
+    func netServiceDidPublish(_ sender: NetService) {
+        setPublished(true)
+        DiagnosticLogger.shared.log("BONJOUR", "Published \(sender.name) (\(sender.type)) on port \(sender.port)")
+    }
+
+    func netService(_ sender: NetService, didNotPublish errorDict: [String: NSNumber]) {
+        setPublished(false)
+        let message = "Bonjour registration failed: \(errorDict)"
+        DiagnosticLogger.shared.log("BONJOUR", message)
+        onFailure?(message)
+    }
+
+    private func setPublished(_ value: Bool) {
+        stateLock.lock()
+        published = value
+        stateLock.unlock()
+    }
+}
+
 /// Hosts the SwiftNIO (`NIOTransportServices`) HTTP/1.1 server and Bonjour advertisement on iOS.
 public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
     @Published public private(set) var lifecycleState: ServerLifecycleState = .stopped
     @Published public private(set) var boundPort: Int = 5000
     @Published public private(set) var isHTTPS: Bool = false
     @Published public private(set) var lastError: String?
+    @Published public private(set) var bonjourError: String?
     @Published public private(set) var generation: Int = 0
 
     public let storagePaths: StoragePaths
@@ -49,6 +101,7 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
 
     private var eventLoopGroup: NIOTSEventLoopGroup?
     private var serverChannel: Channel?
+    private let bonjourPublisher = LanvanBonjourPublisher()
     private let stateQueue = DispatchQueue(label: "com.probz.lanvan.server-lifecycle")
     private let ioQueue = DispatchQueue(label: "com.probz.lanvan.file-io", qos: .userInitiated, attributes: .concurrent)
 
@@ -105,6 +158,7 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
             self.lifecycleState = .starting
             self.isHTTPS = useTLS
             self.lastError = nil
+            self.bonjourError = nil
             self.generation += 1
         }
 
@@ -120,7 +174,8 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
             portProvider: { [weak self] in self?.boundPort ?? port },
             generationProvider: { [weak self] in self?.generation ?? 1 },
             isTLSProvider: { [weak self] in self?.isHTTPS ?? useTLS },
-            networkProvider: { [weak self] in self?.networkMonitor.refreshNow() ?? LanNetworkState(available: false, ipAddress: nil, interfaceName: nil, transport: "NONE", reason: "UNKNOWN") }
+            networkProvider: { [weak self] in self?.networkMonitor.refreshNow() ?? LanNetworkState(available: false, ipAddress: nil, interfaceName: nil, transport: "NONE", reason: "UNKNOWN") },
+            bonjourProvider: { [weak self] in self?.bonjourPublisher.isPublished ?? false }
         )
 
         let sharedIOQueue = self.ioQueue
@@ -162,7 +217,13 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
                 DiagnosticLogger.shared.log("SERVER", "Bound 0.0.0.0:\(actualPort) (TLS=\(useTLS))")
             }
 
-            Self.triggerLocalNetworkPermissionPrompt()
+            if enableBonjour {
+                await MainActor.run {
+                    self.bonjourPublisher.publish(port: actualPort, useTLS: useTLS) { [weak self] message in
+                        self?.bonjourError = message
+                    }
+                }
+            }
         } catch {
             try? await group.shutdownGracefully()
             let mapped = Self.mapBindError(error, port: port)
@@ -180,6 +241,7 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
         guard shouldStop || serverChannel != nil else { return }
 
         await MainActor.run {
+            self.bonjourPublisher.stop()
             self.lifecycleState = .stopping
         }
 
@@ -227,21 +289,6 @@ public final class LanvanHTTPServer: ObservableObject, @unchecked Sendable {
         let tlsOptions = NWProtocolTLS.Options()
         sec_protocol_options_set_local_identity(tlsOptions.securityProtocolOptions, nwIdentity)
         return tlsOptions
-    }
-
-    /// Listening on a TCP port alone does not trigger iOS's Local Network permission dialog (Apple TN3179).
-    /// A brief, non-blocking Bonjour browse forces iOS to prompt the user so Wi-Fi LAN peers are not silently blocked.
-    private static func triggerLocalNetworkPermissionPrompt() {
-        #if os(iOS)
-        let params = NWParameters()
-        params.includePeerToPeer = false
-        let browser = NWBrowser(for: .bonjour(type: "_http._tcp", domain: nil), using: params)
-        let queue = DispatchQueue(label: "com.probz.lanvan.local-network-trigger")
-        browser.start(queue: queue)
-        queue.asyncAfter(deadline: .now() + 1.5) {
-            browser.cancel()
-        }
-        #endif
     }
 
     private static func mapBindError(_ error: Error, port: Int) -> LanvanServerError {

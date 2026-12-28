@@ -1,6 +1,10 @@
 import XCTest
 import NIOHTTP1
+#if canImport(LanvanServerCore)
 @testable import LanvanServerCore
+#else
+@testable import Lanvan
+#endif
 
 final class HTTPServerStage1Tests: XCTestCase {
     private func repoAppURL(_ subdir: String) -> URL {
@@ -119,5 +123,50 @@ final class HTTPServerStage1Tests: XCTestCase {
 
         await server.stop()
         XCTAssertEqual(server.lifecycleState, .stopped)
+    }
+
+    func testNetworkEndpointsNeverAdvertiseLoopbackWhenLANAddressIsMissing() throws {
+        let tempData = FileManager.default.temporaryDirectory.appendingPathComponent("lanvan_ios_no_lan_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempData) }
+
+        let paths = StoragePaths(
+            dataRoot: tempData,
+            staticDir: repoAppURL("static"),
+            templatesDir: repoAppURL("templates")
+        )
+        let router = Router(
+            storagePaths: paths,
+            templateRenderer: TemplateRenderer(templatesDir: repoAppURL("templates")),
+            portProvider: { 5000 },
+            generationProvider: { 1 },
+            networkProvider: {
+                LanNetworkState(available: false, ipAddress: nil, interfaceName: nil, transport: "NONE", reason: "NO_LAN_INTERFACE")
+            }
+        )
+
+        let networkResponse = router.handle(method: .GET, uri: "/api/network-info", headers: HTTPHeaders())
+        guard case .data(let networkStatus, _, let networkBody, _) = networkResponse else {
+            return XCTFail("Expected network-info JSON response")
+        }
+        XCTAssertEqual(networkStatus, .ok)
+        let networkJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: networkBody) as? [String: Any])
+        XCTAssertEqual(networkJSON["lan_ip_url"] as? String, "")
+        XCTAssertFalse(String(decoding: networkBody, as: UTF8.self).contains("127.0.0.1"))
+
+        let statusResponse = router.handle(method: .GET, uri: "/api/server-status", headers: HTTPHeaders())
+        guard case .data(_, _, let statusBody, _) = statusResponse else {
+            return XCTFail("Expected server-status JSON response")
+        }
+        let statusJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: statusBody) as? [String: Any])
+        XCTAssertEqual(statusJSON["network_available"] as? Bool, false)
+        XCTAssertEqual(statusJSON["network_endpoint"] as? String, "")
+        XCTAssertEqual(statusJSON["qr_network_consistency"] as? String, "UNAVAILABLE")
+
+        let qrResponse = router.handle(method: .GET, uri: "/api/qr-code", headers: HTTPHeaders())
+        guard case .data(let qrStatus, _, let qrBody, _) = qrResponse else {
+            return XCTFail("Expected QR error response")
+        }
+        XCTAssertEqual(qrStatus, .serviceUnavailable)
+        XCTAssertFalse(String(decoding: qrBody, as: UTF8.self).contains("127.0.0.1"))
     }
 }

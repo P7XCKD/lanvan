@@ -38,6 +38,7 @@ public final class Router: @unchecked Sendable {
     private let generationProvider: () -> Int
     private let isTLSProvider: () -> Bool
     private let networkProvider: () -> LanNetworkState
+    private let bonjourProvider: () -> Bool
 
     public init(
         storagePaths: StoragePaths,
@@ -50,7 +51,8 @@ public final class Router: @unchecked Sendable {
         portProvider: @escaping () -> Int,
         generationProvider: @escaping () -> Int,
         isTLSProvider: @escaping () -> Bool = { false },
-        networkProvider: @escaping () -> LanNetworkState
+        networkProvider: @escaping () -> LanNetworkState,
+        bonjourProvider: @escaping () -> Bool = { false }
     ) {
         self.storagePaths = storagePaths
         self.templateRenderer = templateRenderer
@@ -64,6 +66,7 @@ public final class Router: @unchecked Sendable {
         self.generationProvider = generationProvider
         self.isTLSProvider = isTLSProvider
         self.networkProvider = networkProvider
+        self.bonjourProvider = bonjourProvider
     }
 
     public func handle(
@@ -573,13 +576,14 @@ public final class Router: @unchecked Sendable {
         let net = networkProvider()
         let port = portProvider()
         let gen = generationProvider()
+        let bonjourActive = bonjourProvider()
         let host = headers.first(name: "host") ?? ""
         let ua = headers.first(name: "user-agent")?.lowercased() ?? ""
         let isIOSClient = ua.contains("iphone") || ua.contains("ipad") || ua.contains("ipod")
         let isSafari = ua.contains("safari") && !ua.contains("chrome") && !ua.contains("crios")
-        let lanHost = net.ipAddress ?? "127.0.0.1"
+        let lanHost = Self.shareableIPAddress(in: net) ?? ""
         let scheme = isTLSProvider() ? "https" : "http"
-        let baseURL = "\(scheme)://\(lanHost):\(port)"
+        let baseURL = lanHost.isEmpty ? "" : "\(scheme)://\(lanHost):\(port)"
         let resourcesReady = Date().timeIntervalSince(startTime) > 1.0
 
         let payload: [String: Any] = [
@@ -589,12 +593,13 @@ public final class Router: @unchecked Sendable {
             "resources_ready": resourcesReady,
             "shutdown": false,
             "server_lifecycle": "RUNNING",
+            "network_available": !lanHost.isEmpty,
             "network_endpoint": baseURL,
             "qr_endpoint": "/api/qr-code?gen=\(gen)",
-            "qr_network_consistency": "PASS",
+            "qr_network_consistency": lanHost.isEmpty ? "UNAVAILABLE" : "PASS",
             "port_\(port)": "BOUND",
-            "mdns_refcount": 0,
-            "mdns_resources": "INACTIVE",
+            "mdns_refcount": bonjourActive ? 1 : 0,
+            "mdns_resources": bonjourActive ? "ACTIVE" : "INACTIVE",
             "event_loop_resources": "CLEAN",
             "duplicate_logger_handlers": 1,
             "server_generation": gen,
@@ -638,20 +643,21 @@ public final class Router: @unchecked Sendable {
         let tls = isTLSProvider()
         let scheme = tls ? "https" : "http"
         let defaultPort = tls ? 443 : 80
-        let ip = net.ipAddress ?? "127.0.0.1"
+        let ip = Self.shareableIPAddress(in: net)
         let portSuffix = (port == defaultPort) ? "" : ":\(port)"
-        let baseURL = "\(scheme)://\(ip)\(portSuffix)"
+        let baseURL = ip.map { "\(scheme)://\($0)\(portSuffix)" } ?? ""
+        let bonjourActive = bonjourProvider()
 
         return jsonResponse([
             "status": "success",
-            "lan_ip": net.ipAddress as Any,
+            "lan_ip": ip.map { $0 as Any } ?? NSNull(),
             "lan_ip_url": baseURL,
             "is_docker": false,
             "docker_needs_host_env": false,
             "hostname": ProcessInfo.processInfo.hostName,
             "mdns": [
-                "status": "inactive",
-                "active": false,
+                "status": bonjourActive ? "active" : "inactive",
+                "active": bonjourActive,
                 "service_name": "Lanvan",
                 "url": "",
                 "mdns_url": "",
@@ -687,16 +693,17 @@ public final class Router: @unchecked Sendable {
         let tls = isTLSProvider()
         let scheme = tls ? "https" : "http"
         let defaultPort = tls ? 443 : 80
-        let ip = net.ipAddress ?? "127.0.0.1"
+        let ip = Self.shareableIPAddress(in: net)
         let portSuffix = (port == defaultPort) ? "" : ":\(port)"
+        let bonjourActive = bonjourProvider()
         return jsonResponse([
-            "status": "inactive",
-            "mdns_active": false,
+            "status": bonjourActive ? "active" : "inactive",
+            "mdns_active": bonjourActive,
             "service_name": "Lanvan",
             "hostname": "",
             "url": "",
             "mdns_url": "",
-            "ip_url": "\(scheme)://\(ip)\(portSuffix)"
+            "ip_url": ip.map { "\(scheme)://\($0)\(portSuffix)" } ?? ""
         ])
     }
 
@@ -705,8 +712,15 @@ public final class Router: @unchecked Sendable {
         let port = portProvider()
         let gen = generationProvider()
         let scheme = isTLSProvider() ? "https" : "http"
-        let defaultURL = "\(scheme)://\(net.ipAddress ?? "127.0.0.1"):\(port)"
-        let text = (query["text"]?.isEmpty == false) ? query["text"]! : defaultURL
+        let defaultURL = Self.shareableIPAddress(in: net).map { "\(scheme)://\($0):\(port)" }
+        let text: String
+        if let requestedText = query["text"], !requestedText.isEmpty {
+            text = requestedText
+        } else if let defaultURL {
+            text = defaultURL
+        } else {
+            return jsonError(status: .serviceUnavailable, message: "No LAN address is available to create a connection QR code")
+        }
         let requestedSize = min(max(Int(query["size"] ?? "") ?? 200, 64), 1024)
 
         guard let pngData = Self.renderQRCodePNG(text: text, targetSize: requestedSize) else {
@@ -721,6 +735,13 @@ public final class Router: @unchecked Sendable {
             return .data(status: .ok, contentType: "image/png", body: Data(), headers: headers + [("Content-Length", "\(pngData.count)")])
         }
         return .data(status: .ok, contentType: "image/png", body: pngData, headers: headers)
+    }
+
+    private static func shareableIPAddress(in network: LanNetworkState) -> String? {
+        guard network.available, let ipAddress = network.ipAddress, !ipAddress.isEmpty else {
+            return nil
+        }
+        return ipAddress
     }
 
     private static func renderQRCodePNG(text: String, targetSize: Int) -> Data? {
